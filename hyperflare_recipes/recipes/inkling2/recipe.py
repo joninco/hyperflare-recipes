@@ -12,12 +12,15 @@ from ignition.declaration import (
 )
 from ignition.errors import UsageError
 from ignition.parameters import (
-    ParameterContext, RecipeParameters, SpeculationParameters, VisionParameters,
+    ParameterContext, ParameterScope, RecipeParameters, SpeculationParameters, VisionParameters, param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
-    DraftQuantizationParameters, NativeDenseActivationsParameters,
+    DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
+    NativeDenseActivationsParameters,
+    OnlineMXFP8Parameters,
 )
 
 from .frontend import SAMPLING_DEFAULTS
@@ -36,7 +39,21 @@ class Inkling2Parameters(RecipeParameters):
     """Preparation parameters for Inkling 2 checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        supported_scopes=("all", "with-vocabulary-head"),
+    )
     draft_quantization: DraftQuantizationParameters | None = None
+    row_shard_prefill: bool = param(
+        False,
+        flag="--row-shard-prefill",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="full-row all-reduce",
+        help="reduce eligible RoCE prefill branch outputs into one contiguous row shard per rank,"
+             " run row-local mixtures, convolutions, and routing on that shard, and gather back to full rows",
+        status_label=lambda v: "row-sharded prefill" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -104,13 +121,20 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
     sampling_defaults=SAMPLING_DEFAULTS,
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
-        device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392),),
+        device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392,
+        scale_compressed_device_bytes={"csf": 329_000_000_000}),),
     context=1048576, page_tokens=128, max_images=4, image_bytes=32 << 20, verification_rows=0,
     parameters=Inkling2Parameters(
         max_concurrency=8, max_concurrency_limit=32, prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=128,
                                           packed_verification=True, graph_budget=64),
         vision=VisionParameters(separable_encoder=True),
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_choices=("nvfp4", "mxfp8"),
+            draft_body_choices=("mxfp8",),
+            draft_body_methods=(),
+            markov_head_choices=("nvfp4", "mxfp8", "fp8"),
+        ),
     ),
     ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
@@ -122,15 +146,15 @@ MINI_SAMPLING_DEFAULTS = SamplingDefaults(temperature=1., top_p=1., top_k=-1)
 
 MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2-mini",
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
-    parameters=replace(RECIPE.parameters, max_concurrency_limit=8, prefill_chunk=8192,
+    parameters=replace(RECIPE.parameters, max_concurrency_limit=32, prefill_chunk=8192,
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64,
                                           packed_verification=True, graph_budget=64,
                                           supported_methods=("dspark", "dflash2")),
         draft_quantization=DraftQuantizationParameters(
             draft_head_choices=("nvfp4", "mxfp8"),
             draft_body_choices=("mxfp8",),
-            draft_body_methods=("dflash2",),
-            markov_head_choices=("nvfp4",),
+            draft_body_methods=(),
+            markov_head_choices=("nvfp4", "mxfp8", "fp8"),
         )),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",
