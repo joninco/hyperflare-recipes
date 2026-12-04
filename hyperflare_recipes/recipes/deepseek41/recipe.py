@@ -117,6 +117,17 @@ class DeepSeek41Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    packed_prefill: bool = param(
+        True,
+        flag="--packed-prefill",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="enabled",
+        help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
+             " short and prefix-warmed prompt bursts",
+        status_label=lambda v: None if v else "packed prefill disabled",
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe collectives (DcpAllToAll / DmaAllReduce) lack a TP3 gather and
     # 24-element-aligned DMA fallback chunks; cross-host SM121 (GB10, 1 GPU/host over RoCE)
@@ -139,6 +150,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        if type(self.packed_prefill) is not bool:
+            raise TypeError("packed_prefill must be a boolean")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
