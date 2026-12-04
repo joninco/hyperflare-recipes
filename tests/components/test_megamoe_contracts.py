@@ -126,6 +126,8 @@ def test_stage_query_validation_and_encoding():
     two_plane = StageQuery(rows=4, words=(1024, 0, 512, 0), min_cold=2)
     assert two_plane.words == (1024, 0, 512, 0)
 
+    assert StageQuery(rows=4, words=(1024, 0, 512, 0), min_cold=1).words == (1024, 0, 512, 0)
+
     for args in (
         (0, (1, 1, 1, 1), 1),
         (True, (1, 1, 1, 1), 1),
