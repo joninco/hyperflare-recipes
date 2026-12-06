@@ -237,7 +237,18 @@ def test_planning_counts_native_experts_and_physical_cache_layout(options, snaps
     assert costs.state_row_bytes == expected_row
     assert costs.page_bytes == expected_page
     assert costs.graph_bytes == (8 << 30) + (3 * 224 * 18_800_640 if staging else 0)
-    assert 1 not in RECIPE.ranks  # Explicit placement must not change ordinary TP admission.
+    assert recipe.ranks is not RECIPE.ranks
+    assert RECIPE.ranks.get(1) != recipe.ranks[1]
+    from ignition.parameters import ParameterContext
+
+    ordinary_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=RECIPE.checkpoints[0],
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        gpus=(),
+    )
+    assert 1 not in RECIPE.parameters.filter_world_sizes(RECIPE.tensor_parallel, ordinary_ctx)  # Explicit placement must not change ordinary TP admission.
 
 
 @pytest.mark.parametrize("staging", [False, True])

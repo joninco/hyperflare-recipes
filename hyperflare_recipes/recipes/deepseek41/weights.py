@@ -148,8 +148,11 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                  share_expert_slabs=False):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
+        from .trellismx import resolve_trellismx_source
+
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
+        self.trellismx_source = resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
         self.engram_full_projection = (
@@ -161,8 +164,25 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.shard = shard
         self._expert_scale_scratch = {}
 
-    def load_experts(self, prefixes, interval, *, scale_compression=...):
+    def load_experts(self, prefixes, interval, *, scale_compression=..., layer=None, draft=False):
         text = self.config.text
+        if not draft and self.trellismx_source is not None:
+            if layer is None:
+                raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
+            from .trellismx import load_ds41_trellis_experts
+
+            return load_ds41_trellis_experts(
+                self.trellismx_source,
+                layer=layer,
+                rank=self.shard.rank,
+                world_size=self.shard.world_size,
+                hidden_size=text["hidden_size"],
+                global_intermediate_size=text["moe_intermediate_size"],
+                num_experts=text["n_routed_experts"],
+                top_k=text["num_experts_per_tok"],
+                swiglu_limit=text["swiglu_limit"],
+                device=self.device,
+            )
         compression = self.expert_scale_compression if scale_compression is ... else scale_compression
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
@@ -174,7 +194,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 if (name.startswith("layers.") or (self.dspark and name.startswith("mtp."))
                     or name.startswith(("vision.", "aligner.", "image_"))
                     or name in ("embed.weight", "norm.weight", "head.weight"))
-                and ".engram.embed." not in name}
+                and ".engram.embed." not in name
+                and not (self.trellismx_source is not None
+                         and name.startswith("layers.") and ".ffn.experts." in name)}
 
     def load_replicated_attention(self, layer):
         text = self.config.text
@@ -220,20 +242,36 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
-            experts = self.tiered_packer.load_or_ingest(
-                layer,
-                lambda: self.load_experts(
-                    [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
-                    interval,
-                    scale_compression=None,
-                ),
-                device=self.device,
-            )
+            if self.trellismx_source is not None:
+                from .trellismx import ds41_inline_csf_options, make_trellismx_layer_loader
+
+                experts = self.tiered_packer.ingest_trellismx_layer(
+                    layer,
+                    self.trellismx_source.root_dir,
+                    global_intermediate_size=text["moe_intermediate_size"],
+                    swiglu_limit=text["swiglu_limit"],
+                    device=self.device,
+                    manifest_sha256=self.trellismx_source.manifest_sha256,
+                    options=ds41_inline_csf_options(),
+                    layer_loader=make_trellismx_layer_loader(self.trellismx_source, rank=shard.rank),
+                )
+            else:
+                experts = self.tiered_packer.load_or_ingest(
+                    layer,
+                    lambda: self.load_experts(
+                        [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
+                        interval,
+                        scale_compression=None,
+                    ),
+                    device=self.device,
+                )
         else:
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
                 interval,
                 scale_compression=None if (not draft and self.share_expert_slabs) else ...,
+                layer=layer,
+                draft=draft,
             )
         shared_down = (
             self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)

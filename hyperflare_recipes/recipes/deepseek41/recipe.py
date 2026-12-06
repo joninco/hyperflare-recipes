@@ -35,6 +35,34 @@ from hyperflare_recipes.parameters import (
 )
 from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 
+_TRELLISMX_NON_MOE_BYTES = 16_000_000_000
+_TRELLISMX_DRAFT_BYTES = 5_500_000_000
+_TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
+_STANDARD_HEADROOM_OVERHEAD = 8 << 30
+_DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
+
+
+def _rank_costs_table(
+    state_row_bytes: int,
+    *,
+    low_overhead_worlds: tuple[int, ...] = (1,),
+) -> MappingProxyType[int, RankCosts]:
+    return MappingProxyType({
+        world: RankCosts(
+            state_row_bytes,
+            113_920,
+            _TRELLISMX_HEADROOM_OVERHEAD if world in low_overhead_worlds else _STANDARD_HEADROOM_OVERHEAD,
+        )
+        for world in _DS41_WORLD_SIZES
+    })
+
+
+def _is_trellismx_checkpoint(checkpoint: Checkpoint | None, standard_offload_bytes: int) -> bool:
+    return bool(
+        checkpoint is not None
+        and checkpoint.device_bytes < standard_offload_bytes
+    )
+
 
 def _resolve_dfly2_checkpoint(snapshot, plan):
     local = Path(snapshot) / "dfly2"
@@ -138,8 +166,15 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        is_trellismx = _is_trellismx_checkpoint(
+            context.checkpoint, self.tiered_moe_offload.offloaded_expert_bytes
+        )
+        is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
         if not self.tiered_moe_offload.enabled:
-            sizes = tuple(size for size in sizes if size != 2)
+            if not is_sm103:
+                sizes = tuple(size for size in sizes if size != 1)
+            if not is_trellismx:
+                sizes = tuple(size for size in sizes if size != 2)
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_vocab)
@@ -200,6 +235,20 @@ class DeepSeek41Parameters(RecipeParameters):
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
 
+    def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
+        headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
+        if (
+            not self.tiered_moe_offload.enabled
+            and context.world_size == 2
+            and _is_trellismx_checkpoint(
+                context.checkpoint, self.tiered_moe_offload.offloaded_expert_bytes
+            )
+        ):
+            # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES
+            # (1 GiB) already reserves physical headroom while plan.reserve_bytes still adds on top.
+            return 0
+        return headroom_bytes
+
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         if (
             self.tiered_moe_offload.uses_shared_extents
@@ -212,7 +261,11 @@ class DeepSeek41Parameters(RecipeParameters):
             base = context.recipe.base_weights_bytes(
                 context.checkpoint, context.world_size, self.speculation,
             )
-            weights_bytes = self.tiered_moe_offload.adjust_weights_bytes(base, context)
+            offload_params = self.tiered_moe_offload
+            if _is_trellismx_checkpoint(context.checkpoint, offload_params.offloaded_expert_bytes):
+                trellis_expert_bytes = max(0, context.checkpoint.device_bytes - _TRELLISMX_NON_MOE_BYTES)
+                offload_params = replace(offload_params, offloaded_expert_bytes=trellis_expert_bytes)
+            weights_bytes = offload_params.adjust_weights_bytes(base, context)
         else:
             weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if self.row_shard_attention and context.world_size is not None:
@@ -252,6 +305,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if plan.speculation is not None and plan.speculation.method == "dfly2"
         else None
     )
+    from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
+
+    tmx_source = resolve_trellismx_source(snapshot, world_size=plan.world_size)
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -259,9 +315,16 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
         resolved_offload = TieredMoeAttachment.resolve_parameters(
-            plan.parameters.tiered_moe_offload, model_tag="deepseek41", hub_cache=plan.hub_cache,
+            plan.parameters.tiered_moe_offload,
+            model_tag=trellismx_predictor_model_tag(tmx_source),
+            hub_cache=plan.hub_cache,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
+    extra_config = (
+        {"trellismx_sidecar_sha256": tmx_source.manifest_sha256}
+        if tmx_source is not None
+        else {}
+    )
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
@@ -269,11 +332,29 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
         sm103=getattr(plan, "sm103", None),
+        **extra_config,
     )
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          ranks=ranks, checkpoint=plan.checkpoint)
+
+
+def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    from .trellismx import resolve_trellismx_source
+
+    source = resolve_trellismx_source(metadata)
+    if source is None:
+        return None
+    device_bytes = source.total_sidecar_bytes + _TRELLISMX_NON_MOE_BYTES
+    return replace(
+        replacement,
+        device_bytes=device_bytes,
+        draft_bytes=_TRELLISMX_DRAFT_BYTES,
+        scale_compressed_device_bytes={"csf": device_bytes},
+        ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2)),
+        plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2)),
+    )
 
 
 def usage(prepared):
@@ -286,13 +367,12 @@ RECIPE = Recipe(
     served_model_name="DeepSeek-V4.1-Flash",
     prepare=prepare,
     usage=usage,
+    inspect_replacement=_inspect_trellismx_replacement,
     speculative_methods=MappingProxyType({
-        "dspark": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)
-        }), draft_bytes=7_932_874_632),
-        "dfly2": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6)
-        }), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False),
+        "dspark": SpeculativeMethod(_rank_costs_table(3_043_840), draft_bytes=7_932_874_632),
+        "dfly2": SpeculativeMethod(
+            _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
+        ),
     }),
     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
@@ -332,6 +412,6 @@ RECIPE = Recipe(
     ),
     max_images=4,
     image_bytes=32 << 20,
-    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
-    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
+    ranks=_rank_costs_table(3_043_840),
+    plain_ranks=_rank_costs_table(2_841_088),
 )

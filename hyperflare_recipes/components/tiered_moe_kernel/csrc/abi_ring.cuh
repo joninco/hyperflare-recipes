@@ -34,6 +34,7 @@ constexpr uint64_t BOUNCE_HOST_OFFSET = 0xffffffffffffffffULL;
 
 constexpr int SMEM_CAP = 1024;
 constexpr int MAX_STAGING_SLOTS = 256;
+constexpr int MAX_DEPTH_SLOTS = 136;
 
 struct alignas(64) ControlHeader {
     // Cache line 0 (0..64): startup geometry populated by Helios before tuning graphs run.
@@ -270,6 +271,9 @@ __device__ __forceinline__ void smem_pick_min_u64(
     __syncthreads();
     out_val = s_red_v[0];
     out_idx = s_red_i[0];
+    // Prevent faster warps from overwriting s_red_v[0]/s_red_i[0] in an immediately
+    // following smem_pick_min_* call before slower warps finish reading out_val/out_idx.
+    __syncthreads();
 }
 
 // Parallel 256-thread argmin over SMEM u64 array `scores[0..cap)`, ignoring 0ULL (clean free slots)
@@ -315,6 +319,7 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
     __syncthreads();
     out_val = s_red_v[0];
     out_idx = s_red_i[0];
+    __syncthreads();
 }
 
 // ==================== Persistent Directory Metadata Layout ====================
@@ -328,11 +333,57 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
 
 constexpr int META_HEADER = 16;
 constexpr int ADMIT_THRESHOLD = 2;
+constexpr int ADMIT_MAX_FREQ = 16;
+constexpr int MAX_RATES = 8;
+
+// Bounded frequency-shielded LRU score for resident VRAM victim selection:
+// - Empty slot (`own < 0`) -> 0 (always picked first, preserving Exclusive 2Q clean_ring).
+// - Cold unconsumed prefetch (`lu <= 1`) -> 1 (always evicted before any touched resident).
+// - Touched resident slot -> `lu + min(max(admit - ADMIT_THRESHOLD, 0), 14) * (2 * L_layers)`.
+//   Grants frequently-hit experts up to +28 decode steps of virtual recency shield against
+//   1-hit burst scans at C=4..16, while remaining strictly bounded so stale experts age out.
+__device__ __forceinline__ uint64_t vram_evict_score(
+    int32_t own, uint64_t lu, int32_t admit, int64_t L_layers
+) {
+    if (own < 0) return 0ULL;
+    if (lu <= 1ULL) return 1ULL;
+    int32_t extra = admit - ADMIT_THRESHOLD;
+    if (extra < 0) extra = 0;
+    if (extra > (ADMIT_MAX_FREQ - ADMIT_THRESHOLD)) extra = (ADMIT_MAX_FREQ - ADMIT_THRESHOLD);
+    uint64_t bonus = static_cast<uint64_t>(extra) * static_cast<uint64_t>(max(L_layers, int64_t{1})) * 2ULL;
+    return lu + bonus;
+}
 
 __device__ __forceinline__ int64_t& m_vram_base(int64_t* m, int l) { return m[META_HEADER + 4 * l + 0]; }
 __device__ __forceinline__ int64_t& m_vram_cap(int64_t* m, int l)  { return m[META_HEADER + 4 * l + 1]; }
 __device__ __forceinline__ int64_t& m_ram_base(int64_t* m, int l)  { return m[META_HEADER + 4 * l + 2]; }
 __device__ __forceinline__ int64_t& m_ram_cap(int64_t* m, int l)   { return m[META_HEADER + 4 * l + 3]; }
+
+// Per-(layer, rate) sub-bucket layout appended after META_HEADER + 4*L in variable-rate mode.
+__device__ __forceinline__ int64_t& m_r_vram_base(int64_t* m, int L, int R, int l, int r) {
+    return m[META_HEADER + 4 * L + 4 * (l * R + r) + 0];
+}
+__device__ __forceinline__ int64_t& m_r_vram_cap(int64_t* m, int L, int R, int l, int r) {
+    return m[META_HEADER + 4 * L + 4 * (l * R + r) + 1];
+}
+__device__ __forceinline__ int64_t& m_r_ram_base(int64_t* m, int L, int R, int l, int r) {
+    return m[META_HEADER + 4 * L + 4 * (l * R + r) + 2];
+}
+__device__ __forceinline__ int64_t& m_r_ram_cap(int64_t* m, int L, int R, int l, int r) {
+    return m[META_HEADER + 4 * L + 4 * (l * R + r) + 3];
+}
+__device__ __forceinline__ uint64_t slot_byte_off(int32_t s, int64_t slab_bytes, const int64_t* slot_offs) {
+    return (slot_offs != nullptr)
+        ? static_cast<uint64_t>(slot_offs[s])
+        : static_cast<uint64_t>(s) * static_cast<uint64_t>(slab_bytes);
+}
+__device__ __forceinline__ uint64_t expert_extent_bytes(
+    int idx, int64_t slab_bytes, const int32_t* expert_rate_all, const int64_t* rate_bytes
+) {
+    return (expert_rate_all != nullptr && rate_bytes != nullptr)
+        ? static_cast<uint64_t>(rate_bytes[expert_rate_all[idx]])
+        : static_cast<uint64_t>(slab_bytes);
+}
 
 __device__ __forceinline__ int64_t excl_clean_ring(int64_t vcap) {
     return (vcap >= 16) ? min(int64_t{8}, vcap / 8) : ((vcap >= 8) ? int64_t{2} : int64_t{0});
@@ -344,6 +395,12 @@ __device__ __forceinline__ bool is_exclusive_ram_layer(int64_t vcap, int64_t rca
 
 __device__ __forceinline__ bool layer_no_nvme_needed(int64_t vcap, int64_t rcap, int E) {
     if (rcap <= 0 || rcap >= E) return true;
+    return (vcap > 0) && ((vcap - excl_clean_ring(vcap)) + rcap >= E);
+}
+
+__device__ __forceinline__ bool layer_no_second_horizon_needed(int64_t vcap, int64_t rcap, int E) {
+    if (rcap <= 0) return true;
+    if (rcap >= E) return (vcap <= 0 || vcap >= E);
     return (vcap > 0) && ((vcap - excl_clean_ring(vcap)) + rcap >= E);
 }
 

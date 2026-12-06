@@ -45,7 +45,13 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     int32_t* wait_comp_slots,
     uint64_t* wait_cookies,
     int layer, int E, int T_cap, int top_k, int S_active,
-    int tile_start, int tile_end, int wait_inline
+    int tile_start, int tile_end, int wait_inline,
+    const int64_t* vram_slot_byte_off = nullptr,
+    const int64_t* ram_slot_byte_off = nullptr,
+    const int32_t* expert_rate_all = nullptr,
+    const int64_t* rate_bytes = nullptr,
+    int num_rates = 1,
+    int direct_p8_mode = 0
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -61,10 +67,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             int k = i - t * top_k;
             int e = route_ids[i];
             if (t < n_tok && e >= 0 && e < E && (tile_start < 0 || (e >= tile_start && e < tile_end))) {
-                out_local_ids[i] = (tile_start >= 0) ? (e - tile_start) : (k % S_active);
+                out_local_ids[i] = direct_p8_mode ? e : ((tile_start >= 0) ? (e - tile_start) : (k % S_active));
                 out_weights[i] = route_weights[i];
             } else {
-                out_local_ids[i] = k % S_active;
+                out_local_ids[i] = direct_p8_mode ? -1 : (k % S_active);
                 out_weights[i] = 0.0f;
             }
         }
@@ -88,7 +94,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         const uint32_t uniq_mask = __ballot_sync(0xffffffffu, is_unique);
         if (ok) {
             const int pos = __popc(uniq_mask & ((1u << leader) - 1u));
-            out_local_ids[tid] = pos;
+            out_local_ids[tid] = direct_p8_mode ? e : pos;
             out_weights[tid] = route_weights[tid];
             if (is_unique) {
                 active_expert_ids[pos] = e;
@@ -97,7 +103,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 wait_cookies[pos] = 0;
             }
         } else if (tid < top_k) {
-            out_local_ids[tid] = 0;
+            out_local_ids[tid] = direct_p8_mode ? -1 : 0;
             out_weights[tid] = 0.0f;
         }
         if (tid == 0) {
@@ -113,7 +119,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     __shared__ int32_t s_U;
     __shared__ int32_t s_M;
     __shared__ uint64_t s_step_clock;
-    __shared__ int64_t s_vbase, s_vcap, s_rbase, s_rcap;
+    __shared__ int64_t s_L, s_vbase, s_vcap, s_rbase, s_rcap;
     __shared__ uint64_t s_vscore[SMEM_CAP];
     __shared__ uint64_t s_rscore[SMEM_CAP];
     __shared__ uint64_t s_red_v[8];
@@ -129,6 +135,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     if (tid == 0) {
         if (!full_res) {
             s_step_clock = static_cast<uint64_t>(++dir_meta[7]);
+            s_L = dir_meta[0];
             s_vbase = m_vram_base(dir_meta, layer);
             s_vcap = m_vram_cap(dir_meta, layer);
             s_rbase = m_ram_base(dir_meta, layer);
@@ -142,7 +149,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int total_rk = T_cap * top_k;
     const int valid_rk = n_tok * top_k;
 
-    // Phase 1: Deterministic deduplication & local-id remapping
+    // Phase 1: Deterministic deduplication & local-id remapping (or identity preserving for direct_p8_mode)
     if (T_cap <= 8 && tile_start < 0) {
         // Fast decode path (<= 80 pairs): O(1) SMEM map on tid 0 (~0.4 us), parallel zero-pad tail
         if (tid == 0) {
@@ -150,7 +157,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             for (int i = 0; i < valid_rk; ++i) {
                 int e = route_ids[i];
                 if (e < 0 || e >= E) {
-                    out_local_ids[i] = 0;
+                    out_local_ids[i] = direct_p8_mode ? -1 : 0;
                     out_weights[i] = 0.0f;
                     continue;
                 }
@@ -163,19 +170,19 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         active_expert_ids[U] = e;
                         ++U;
                     } else {
-                        out_local_ids[i] = 0;
+                        out_local_ids[i] = direct_p8_mode ? -1 : 0;
                         out_weights[i] = 0.0f;
                         continue;
                     }
                 }
-                out_local_ids[i] = static_cast<int32_t>(loc);
+                out_local_ids[i] = direct_p8_mode ? e : static_cast<int32_t>(loc);
                 out_weights[i] = route_weights[i];
             }
             s_U = U;
             *active_count_out = U;
         }
         for (int i = valid_rk + tid; i < total_rk; i += 256) {
-            out_local_ids[i] = 0;
+            out_local_ids[i] = direct_p8_mode ? -1 : 0;
             out_weights[i] = 0.0f;
         }
         __syncthreads();
@@ -211,12 +218,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 int e = route_ids[i];
                 int16_t loc = (e >= 0 && e < E) ? s_exp_to_loc[e] : static_cast<int16_t>(-1);
                 if (loc >= 0) {
-                    out_local_ids[i] = static_cast<int32_t>(loc);
+                    out_local_ids[i] = direct_p8_mode ? e : static_cast<int32_t>(loc);
                     out_weights[i] = route_weights[i];
                     continue;
                 }
             }
-            out_local_ids[i] = 0;
+            out_local_ids[i] = direct_p8_mode ? -1 : 0;
             out_weights[i] = 0.0f;
         }
         __syncthreads();
@@ -277,7 +284,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             inflight_slot[idx] = -1;
             inflight_is_bypass[idx] = 0;
         }
-        admit_score[idx] += 1;
+        if (admit_score[idx] < ADMIT_MAX_FREQ) admit_score[idx] += 1;
         int32_t vs = vram_slot[idx];
         if (vs >= 0) {
             vram_pin_step[vs] = step_clock;
@@ -329,6 +336,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int rcap = static_cast<int>(min(s_rcap, static_cast<int64_t>(SMEM_CAP)));
     const int64_t vbase = s_vbase;
     const int64_t rbase = s_rbase;
+    const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
+    const bool exclusive_ram = (!is_varrate_pool) && is_exclusive_ram_layer(vcap, rcap, E);
 
     for (int i = tid; i < vcap; i += 256) {
         int32_t s = static_cast<int32_t>(vbase + i);
@@ -345,7 +354,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             }
             if (!busy) {
                 int32_t own = vram_owner[s];
-                sc = (own < 0) ? uint64_t{0} : (vram_last_use[s] > 1 ? vram_last_use[s] : uint64_t{1});
+                int32_t adm = (own >= 0) ? admit_score[layer * E + own] : 0;
+                sc = vram_evict_score(own, vram_last_use[s], adm, s_L);
             }
         }
         s_vscore[i] = sc;
@@ -371,7 +381,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 // When RAM is full-inclusive, use pure recency LRU; under exclusive RAM, prefer evicting
                 // any shadowed duplicate before unique RAM-only experts.
                 uint64_t lu = ram_last_use[s] > 1 ? ram_last_use[s] : uint64_t{1};
-                sc = (!is_exclusive_ram_layer(vcap, rcap, E))
+                sc = (!exclusive_ram)
                     ? lu
                     : ((vram_slot[layer * E + own] >= 0) ? lu : ((1ULL << 62) | lu));
             }
@@ -392,19 +402,27 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
     __syncthreads();
 
+    const int L_meta = static_cast<int>(dir_meta[0]);
     const int64_t slab_bytes = dir_meta[2];
     const uint64_t epoch = static_cast<uint64_t>(dir_meta[10]);
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
     const uint64_t ring_cap = s_ring_cap;
     const uint64_t comp_slots = s_comp_slots;
+    const bool var_rate = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr && is_varrate_pool);
 
     for (int m = 0; m < M; ++m) {
         const int u = s_miss_u[m];
         const int e = s_active_e[u];
         const int idx = layer * E + e;
-        const bool exclusive_ram = is_exclusive_ram_layer(vcap, rcap, E);
         const bool use_excl_d2h = (exclusive_ram && vcap >= 8 && tile_start < 0);
+        const int erate = var_rate ? expert_rate_all[idx] : 0;
+        const int64_t vr_base = var_rate ? m_r_vram_base(dir_meta, L_meta, num_rates, layer, erate) : vbase;
+        const int vr_cap = var_rate ? static_cast<int>(min(m_r_vram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : vcap;
+        const int vr_off = static_cast<int>(vr_base - vbase);
+        const int64_t rr_base = var_rate ? m_r_ram_base(dir_meta, L_meta, num_rates, layer, erate) : rbase;
+        const int rr_cap = var_rate ? static_cast<int>(min(m_r_ram_cap(dir_meta, L_meta, num_rates, layer, erate), static_cast<int64_t>(SMEM_CAP))) : rcap;
+        const int rr_off = static_cast<int>(rr_base - rbase);
 
         if (tid == 0) {
             // If a RAM warm or DEV_TO_HOST demotion is already in flight for this expert,
@@ -423,7 +441,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             }
             // Non-polluting prefill policy: tiled prefill sweeps (tile_start >= 0) touch all E
             // experts sequentially and must not evict the hot decode working set from Host RAM.
-            s_need_ram = (tile_start < 0 && rcap > 0 && (use_excl_d2h || (ram_slot[idx] < 0 && ram_inflight_slot[idx] < 0))) ? 1 : 0;
+            s_need_ram = (tile_start < 0 && rr_cap > 0 && (use_excl_d2h || (ram_slot[idx] < 0 && ram_inflight_slot[idx] < 0))) ? 1 : 0;
         }
         __syncthreads();
 
@@ -431,17 +449,17 @@ __global__ void tiered_moe_demand_and_remap_kernel(
         uint64_t best_vv = UINT64_MAX;
         int32_t vic_vi = -1;
         uint64_t vic_vv = UINT64_MAX;
-        if (vcap > 0) {
-            smem_pick_min_u64(s_vscore, vcap, tid, s_red_v, s_red_i, best_vi, best_vv);
+        if (vr_cap > 0) {
+            smem_pick_min_u64(s_vscore + vr_off, vr_cap, tid, s_red_v, s_red_i, best_vi, best_vv);
             if (use_excl_d2h && best_vi >= 0 && best_vv == 0ULL) {
-                smem_pick_min_ge1_u64(s_vscore, vcap, tid, s_red_v, s_red_i, vic_vi, vic_vv);
+                smem_pick_min_ge1_u64(s_vscore + vr_off, vr_cap, tid, s_red_v, s_red_i, vic_vi, vic_vv);
             }
         }
 
         int32_t best_ri = -1;
         uint64_t best_rv = UINT64_MAX;
         if (s_need_ram) {
-            smem_pick_min_u64(s_rscore, rcap, tid, s_red_v, s_red_i, best_ri, best_rv);
+            smem_pick_min_u64(s_rscore + rr_off, rr_cap, tid, s_red_v, s_red_i, best_ri, best_rv);
         }
 
         if (tid == 0) {
@@ -457,30 +475,31 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 // NVMe misses (`rslot_cur < 0`) route through bypass VRAM and populate Host RAM
                 // without evicting persistent VRAM or issuing DEV_TO_HOST.
                 if (rslot_cur >= 0 && best_vi >= 0 && best_vv == 0ULL && vic_vi >= 0 && best_ri >= 0
-                    && vram_owner[vbase + vic_vi] >= 0) {
-                    dst_vram = static_cast<int32_t>(vbase + best_vi);
-                    s_vscore[best_vi] = UINT64_MAX;
+                    && vram_owner[vr_base + vic_vi] >= 0) {
+                    dst_vram = static_cast<int32_t>(vr_base + best_vi);
+                    s_vscore[vr_off + best_vi] = UINT64_MAX;
                     vram_owner[dst_vram] = e;
                     admit_score[idx] = ADMIT_THRESHOLD;
                     do_excl_d2h_demote = true;
                 }
             } else {
-                const bool want_promote = (vcap > 0) && (tile_start < 0) && (
+                const bool want_promote = (vr_cap > 0) && (tile_start < 0) && (
                     (bypass_cap == 0) || (admit_score[idx] >= ADMIT_THRESHOLD)
                 );
                 // Tiled prefill sweeps (`tile_start >= 0`) must never steal clean_ring free slots
                 // or pollute persistent VRAM; they route through bypass slots instead.
                 if (best_vi >= 0 && tile_start < 0 && (want_promote || best_vv == 0ULL)) {
-                    dst_vram = static_cast<int32_t>(vbase + best_vi);
-                    s_vscore[best_vi] = UINT64_MAX;
+                    dst_vram = static_cast<int32_t>(vr_base + best_vi);
+                    s_vscore[vr_off + best_vi] = UINT64_MAX;
                     int32_t old_e = vram_owner[dst_vram];
                     if (old_e >= 0) {
                         int old_idx = layer * E + old_e;
                         if (vram_slot[old_idx] == dst_vram) vram_slot[old_idx] = -1;
                         if (inflight_slot[old_idx] == dst_vram) inflight_slot[old_idx] = -1;
-                        if (exclusive_ram) admit_score[old_idx] = 0;
+                        admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                     }
                     vram_owner[dst_vram] = e;
+                    admit_score[idx] = ADMIT_THRESHOLD;
                 }
             }
             if (dst_vram < 0 && bypass_cap > 0) {
@@ -529,22 +548,23 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 }
             }
             if (dst_vram < 0 && best_vi >= 0) {
-                dst_vram = static_cast<int32_t>(vbase + best_vi);
-                s_vscore[best_vi] = UINT64_MAX;
+                dst_vram = static_cast<int32_t>(vr_base + best_vi);
+                s_vscore[vr_off + best_vi] = UINT64_MAX;
                 int32_t old_e = vram_owner[dst_vram];
                 if (old_e >= 0) {
                     int old_idx = layer * E + old_e;
                     if (vram_slot[old_idx] == dst_vram) vram_slot[old_idx] = -1;
                     if (inflight_slot[old_idx] == dst_vram) inflight_slot[old_idx] = -1;
-                    if (exclusive_ram) admit_score[old_idx] = 0;
+                    admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                 }
                 vram_owner[dst_vram] = e;
+                admit_score[idx] = ADMIT_THRESHOLD;
                 is_bypass = false;
             }
-            if (dst_vram < 0 && vcap > 0) {
+            if (dst_vram < 0 && vr_cap > 0) {
                 // Last resort (only if bypass_cap == 0 and every persistent slot was future-pinned by prefetch)
-                for (int i = 0; i < vcap; ++i) {
-                    int32_t s = static_cast<int32_t>(vbase + i);
+                for (int i = 0; i < vr_cap; ++i) {
+                    int32_t s = static_cast<int32_t>(vr_base + i);
                     if (vram_pin_step[s] == step_clock) continue;
                     int32_t cs = vram_slot_comp[s];
                     if (cs >= 0 && ld_comp_u64(comp + cs, is_dev) < vram_slot_cookie[s]) continue;
@@ -554,9 +574,10 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         int old_idx = layer * E + old_e;
                         if (vram_slot[old_idx] == s) vram_slot[old_idx] = -1;
                         if (inflight_slot[old_idx] == s) inflight_slot[old_idx] = -1;
-                        if (exclusive_ram) admit_score[old_idx] = 0;
+                        admit_score[old_idx] = exclusive_ram ? 0 : ADMIT_THRESHOLD;
                     }
                     vram_owner[s] = e;
+                    admit_score[idx] = ADMIT_THRESHOLD;
                     dst_vram = s;
                     is_bypass = false;
                     break;
@@ -582,20 +603,21 @@ __global__ void tiered_moe_demand_and_remap_kernel(
 
             uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
             uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+            uint64_t xfer_bytes = expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes);
 
             TransferCommand cmd{};
             cmd.priority = PRIO_DEMAND;
             cmd.extent_id = static_cast<uint32_t>(idx);
             cmd.completion_slot = cslot;
-            cmd.device_offset = static_cast<uint64_t>(dst_vram) * static_cast<uint64_t>(slab_bytes);
-            cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+            cmd.device_offset = slot_byte_off(dst_vram, slab_bytes, vram_slot_byte_off);
+            cmd.nbytes = xfer_bytes;
             cmd.epoch = epoch;
             cmd.signal_value = cookie;
 
             int32_t rslot = rslot_cur;
             if (rslot >= 0) {
                 cmd.opcode = OPCODE_HOST_TO_DEV;
-                cmd.host_offset = static_cast<uint64_t>(rslot) * static_cast<uint64_t>(slab_bytes);
+                cmd.host_offset = slot_byte_off(rslot, slab_bytes, ram_slot_byte_off);
                 if (exclusive_ram && !is_bypass) {
                     // Strictly exclusive promotion: release RAM ownership now while keeping
                     // ram_slot_comp set so the slot becomes free (`score == 0`) once H2D completes.
@@ -617,15 +639,15 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 // Under exclusive_ram: direct VRAM promotions use the bounce buffer (keeping RAM
                 // 100% disjoint for demoted victims); bypass fallbacks also populate RAM.
                 if (best_ri >= 0 && tile_start < 0 && (!exclusive_ram || is_bypass)) {
-                    new_rslot = static_cast<int32_t>(rbase + best_ri);
-                    s_rscore[best_ri] = UINT64_MAX;
+                    new_rslot = static_cast<int32_t>(rr_base + best_ri);
+                    s_rscore[rr_off + best_ri] = UINT64_MAX;
                     int32_t old_re = ram_owner[new_rslot];
                     if (old_re >= 0) {
                         int old_ridx = layer * E + old_re;
                         if (ram_slot[old_ridx] == new_rslot) ram_slot[old_ridx] = -1;
                         if (ram_inflight_slot[old_ridx] == new_rslot) ram_inflight_slot[old_ridx] = -1;
                     }
-                    cmd.host_offset = static_cast<uint64_t>(new_rslot) * static_cast<uint64_t>(slab_bytes);
+                    cmd.host_offset = slot_byte_off(new_rslot, slab_bytes, ram_slot_byte_off);
                     ram_owner[new_rslot] = e;
                     ram_last_use[new_rslot] = step_clock;
                     ram_slot_comp[new_rslot] = static_cast<int32_t>(cslot);
@@ -653,12 +675,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             // Full-duplex DEV_TO_HOST demotion of the LRU VRAM victim into Host RAM, replenishing
             // the clean free VRAM ring with zero data hazard against the concurrent H2D transfer.
             if (do_excl_d2h_demote && !is_bypass) {
-                int32_t vic_vram = static_cast<int32_t>(vbase + vic_vi);
-                int32_t dst_ram = static_cast<int32_t>(rbase + best_ri);
+                int32_t vic_vram = static_cast<int32_t>(vr_base + vic_vi);
+                int32_t dst_ram = static_cast<int32_t>(rr_base + best_ri);
                 int32_t old_e = vram_owner[vic_vram];
                 if (old_e >= 0) {
-                    s_vscore[vic_vi] = UINT64_MAX;
-                    s_rscore[best_ri] = UINT64_MAX;
+                    s_vscore[vr_off + vic_vi] = UINT64_MAX;
+                    s_rscore[rr_off + best_ri] = UINT64_MAX;
                     uint64_t d2h_cookie = static_cast<uint64_t>(++dir_meta[9]);
                     uint32_t d2h_cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
 
@@ -690,9 +712,9 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     d2h_cmd.priority = PRIO_WARM;
                     d2h_cmd.extent_id = static_cast<uint32_t>(old_idx);
                     d2h_cmd.completion_slot = d2h_cslot;
-                    d2h_cmd.host_offset = static_cast<uint64_t>(dst_ram) * static_cast<uint64_t>(slab_bytes);
-                    d2h_cmd.device_offset = static_cast<uint64_t>(vic_vram) * static_cast<uint64_t>(slab_bytes);
-                    d2h_cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+                    d2h_cmd.host_offset = slot_byte_off(dst_ram, slab_bytes, ram_slot_byte_off);
+                    d2h_cmd.device_offset = slot_byte_off(vic_vram, slab_bytes, vram_slot_byte_off);
+                    d2h_cmd.nbytes = expert_extent_bytes(old_idx, slab_bytes, expert_rate_all, rate_bytes);
                     d2h_cmd.epoch = epoch;
                     d2h_cmd.signal_value = d2h_cookie;
                     stage_cmd(hdr, ring_cap, s_tail, s_cached_head, d2h_cmd, true);
@@ -812,6 +834,112 @@ __global__ void tiered_moe_wait_kernel(
     }
 }
 
+// Zero-copy TrellisMX P8 wait + 64-bit u32 stream-base pointer binder.
+// Waits on any pending DEMAND cookies for active experts, retires inflight directory state,
+// and updates layer_w13_base_upload[2*e + 0/1] & layer_w2_base[e] directly to DEVICE_POOL
+// uint32 word offsets — eliminating both the 1.2 GiB staging buffer and the gather copy.
+__global__ void tiered_moe_wait_and_bind_p8_kernel(
+    uint8_t* control_raw,
+    uint64_t* dev_comp,
+    const int64_t* dir_meta,
+    int32_t* vram_slot,
+    int32_t* ram_slot,
+    int32_t* inflight_slot,
+    int32_t* inflight_is_bypass,
+    int32_t* ram_inflight_slot,
+    int32_t* ram_inflight_comp,
+    int32_t* vram_owner,
+    int32_t* vram_slot_comp,
+    int32_t* ram_owner,
+    int32_t* ram_slot_comp,
+    const int32_t* active_count_ptr,
+    const int32_t* active_expert_ids,
+    const int32_t* gather_src_slots,
+    const int32_t* wait_comp_slots,
+    const uint64_t* wait_cookies,
+    const int64_t* vram_slot_byte_off,
+    const int32_t* expert_rate_all,
+    const int64_t* rate_bytes,
+    int64_t* layer_w13_base_upload,
+    int64_t* layer_w2_base,
+    int layer, int E
+) {
+    if (blockIdx.x != 0) return;
+    const int tid = threadIdx.x;
+    if (dir_meta[0] == 0) {
+        for (int e = tid; e < E; e += blockDim.x) {
+            layer_w13_base_upload[2 * e + 0] = 0;
+            layer_w13_base_upload[2 * e + 1] = 0;
+            layer_w2_base[e] = 0;
+        }
+        return;
+    }
+
+    const int U = *active_count_ptr;
+    if (tid >= U) return;
+
+    const bool full_res = (dir_meta[12] != 0);
+    const int64_t slab_bytes = dir_meta[2];
+    auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
+    const bool is_dev = full_res ? false : is_dev_completions(hdr, dev_comp);
+    uint64_t* comp = full_res ? nullptr : completions_ptr(hdr, dev_comp);
+
+    for (int u = tid; u < U; u += blockDim.x) {
+        const int e = active_expert_ids[u];
+        const int idx = layer * E + e;
+        bool ok = true;
+        if (!full_res) {
+            int32_t cs = wait_comp_slots[u];
+            if (cs >= 0) {
+                if (!wait_cookie(hdr, comp, static_cast<uint32_t>(cs), wait_cookies[u], is_dev)) {
+                    ok = false;
+                } else {
+                    int32_t s = inflight_slot[idx];
+                    if (s >= 0) {
+                        if (inflight_is_bypass[idx] == 0) {
+                            vram_slot[idx] = s;
+                            vram_owner[s] = e;
+                        } else {
+                            if (vram_owner[s] == idx) vram_owner[s] = -1;
+                        }
+                        vram_slot_comp[s] = -1;
+                        inflight_slot[idx] = -1;
+                        inflight_is_bypass[idx] = 0;
+                    }
+                    int32_t rs = ram_inflight_slot[idx];
+                    if (rs >= 0 && ram_inflight_comp[idx] == cs) {
+                        ram_slot[idx] = rs;
+                        ram_owner[rs] = e;
+                        ram_slot_comp[rs] = -1;
+                        ram_inflight_slot[idx] = -1;
+                    } else {
+                        int32_t rhit = ram_slot[idx];
+                        if (rhit >= 0 && ram_slot_comp[rhit] == cs) {
+                            ram_slot_comp[rhit] = -1;
+                        }
+                    }
+                }
+            }
+        }
+        if (ok) {
+            const int32_t src_slot = gather_src_slots[u];
+            const int64_t byte_off = static_cast<int64_t>(
+                slot_byte_off(src_slot, slab_bytes, vram_slot_byte_off));
+            const int64_t nbytes = static_cast<int64_t>(
+                expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
+            const int64_t base_u32 = byte_off >> 2;
+            const int64_t proj_u32 = nbytes / 12;
+            layer_w13_base_upload[2 * e + 0] = base_u32;
+            layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
+            layer_w2_base[e] = base_u32 + 2 * proj_u32;
+        } else {
+            layer_w13_base_upload[2 * e + 0] = 0;
+            layer_w13_base_upload[2 * e + 1] = 0;
+            layer_w2_base[e] = 0;
+        }
+    }
+}
+
 // 188-SM coalesced 16-byte (uint4) copy from DEVICE_POOL slots into shared contiguous b12x staging buffers.
 // Zero int64 divisions and zero inner-loop branches for full GDDR7 saturation (~1.6 TB/s).
 __global__ void tiered_moe_gather_kernel(
@@ -905,7 +1033,13 @@ static void launch_demand_and_remap_impl(
     torch::Tensor out_local_ids, torch::Tensor out_weights,
     torch::Tensor active_count, torch::Tensor active_expert_ids,
     torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
-    int layer, int E, int S_active, int tile_start, int tile_end, int wait_inline
+    int layer, int E, int S_active, int tile_start, int tile_end, int wait_inline,
+    c10::optional<torch::Tensor> vram_slot_byte_off,
+    c10::optional<torch::Tensor> ram_slot_byte_off,
+    c10::optional<torch::Tensor> expert_rate_all,
+    c10::optional<torch::Tensor> rate_bytes,
+    int num_rates,
+    int direct_p8_mode
 ) {
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = static_cast<int>(route_ids.size(0));
@@ -931,7 +1065,12 @@ static void launch_demand_and_remap_impl(
         active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
         gather_src_slots.data_ptr<int32_t>(), wait_comp_slots.data_ptr<int32_t>(),
         reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
-        layer, E, T_cap, top_k, S_active, tile_start, tile_end, wait_inline);
+        layer, E, T_cap, top_k, S_active, tile_start, tile_end, wait_inline,
+        vram_slot_byte_off.has_value() ? vram_slot_byte_off->data_ptr<int64_t>() : nullptr,
+        ram_slot_byte_off.has_value() ? ram_slot_byte_off->data_ptr<int64_t>() : nullptr,
+        expert_rate_all.has_value() ? expert_rate_all->data_ptr<int32_t>() : nullptr,
+        rate_bytes.has_value() ? rate_bytes->data_ptr<int64_t>() : nullptr,
+        num_rates, direct_p8_mode);
 }
 
 void tiered_moe_demand_and_remap(
@@ -950,7 +1089,13 @@ void tiered_moe_demand_and_remap(
     torch::Tensor out_local_ids, torch::Tensor out_weights,
     torch::Tensor active_count, torch::Tensor active_expert_ids,
     torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
-    int layer, int E, int S_active, int tile_start, int tile_end
+    int layer, int E, int S_active, int tile_start, int tile_end,
+    c10::optional<torch::Tensor> vram_slot_byte_off,
+    c10::optional<torch::Tensor> ram_slot_byte_off,
+    c10::optional<torch::Tensor> expert_rate_all,
+    c10::optional<torch::Tensor> rate_bytes,
+    int num_rates,
+    int direct_p8_mode
 ) {
     launch_demand_and_remap_impl(
         control, dev_comp, dir_meta,
@@ -963,7 +1108,8 @@ void tiered_moe_demand_and_remap(
         route_ids, route_weights, num_valid_tokens,
         out_local_ids, out_weights,
         active_count, active_expert_ids, gather_src_slots, wait_comp_slots, wait_cookies,
-        layer, E, S_active, tile_start, tile_end, 0);
+        layer, E, S_active, tile_start, tile_end, 0,
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates, direct_p8_mode);
 }
 
 void tiered_moe_demand_and_wait(
@@ -995,7 +1141,8 @@ void tiered_moe_demand_and_wait(
         route_ids, route_weights, num_valid_tokens,
         out_local_ids, out_weights,
         active_count, active_expert_ids, gather_src_slots, wait_comp_slots, wait_cookies,
-        layer, E, S_active, tile_start, tile_end, 1);
+        layer, E, S_active, tile_start, tile_end, 1,
+        c10::nullopt, c10::nullopt, c10::nullopt, c10::nullopt, 1, 0);
 }
 
 void tiered_moe_wait_and_gather(
@@ -1075,6 +1222,40 @@ void tiered_moe_wait_only(
         ram_owner.data_ptr<int32_t>(), ram_slot_comp.data_ptr<int32_t>(),
         active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
         wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
+        layer, E);
+}
+
+void tiered_moe_wait_and_bind_p8(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp,
+    torch::Tensor vram_owner, torch::Tensor vram_slot_comp,
+    torch::Tensor ram_owner, torch::Tensor ram_slot_comp,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
+    torch::Tensor vram_slot_byte_off, torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor layer_w13_base_upload, torch::Tensor layer_w2_base,
+    int layer, int E
+) {
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_wait_and_bind_p8_kernel<<<1, 128, 0, stream>>>(
+        control.data_ptr<uint8_t>(),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        dir_meta.data_ptr<int64_t>(),
+        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+        ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
+        vram_owner.data_ptr<int32_t>(), vram_slot_comp.data_ptr<int32_t>(),
+        ram_owner.data_ptr<int32_t>(), ram_slot_comp.data_ptr<int32_t>(),
+        active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(),
+        wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
+        vram_slot_byte_off.data_ptr<int64_t>(),
+        expert_rate_all.data_ptr<int32_t>(),
+        rate_bytes.data_ptr<int64_t>(),
+        layer_w13_base_upload.data_ptr<int64_t>(),
+        layer_w2_base.data_ptr<int64_t>(),
         layer, E);
 }
 

@@ -2262,3 +2262,539 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
     finally:
         rt.close()
 
+
+def _ref_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    xf = x.float()
+    r = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)
+    return xf * r * w.float()
+
+
+def _ref_shadow_init_ctx(
+    ctx_in: torch.Tensor | None,
+    *,
+    ctx_norm_w: torch.Tensor,
+    ctx_fc1_w: torch.Tensor,
+    ctx_fc1_b: torch.Tensor,
+    ctx_fc2_w: torch.Tensor,
+    ctx_fc2_b: torch.Tensor,
+    ctx_h0_gate: torch.Tensor | None,
+    ctx_h0_null: torch.Tensor | None,
+    da_nw: torch.Tensor,
+    da_kvw: torch.Tensor,
+    ctx_mode: int,
+    t_count: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Pure-PyTorch FP32 reference for tiered_moe_shadow_init_ctx."""
+    if ctx_in is not None:
+        xn = _ref_rms_norm(ctx_in, ctx_norm_w)
+        a = torch.nn.functional.silu(xn @ ctx_fc1_w.float().T + ctx_fc1_b.float())
+        s_ctx = a @ ctx_fc2_w.float().T + ctx_fc2_b.float()
+        x_da = _ref_rms_norm(s_ctx, da_nw)
+        d_attn = da_kvw.shape[0] // 2
+        k0 = x_da @ da_kvw[:d_attn].float().T
+        v0 = x_da @ da_kvw[d_attn:].float().T
+        if ctx_mode == 1:
+            s_state = s_ctx.clone()
+        elif ctx_mode == 2:
+            g = ctx_h0_gate.float() if ctx_h0_gate is not None else torch.ones_like(s_ctx[0])
+            s_state = s_ctx * g[None, :]
+        else:
+            s_state = None
+        return k0, v0, s_state
+    if ctx_mode == 1 and ctx_h0_null is not None:
+        return None, None, ctx_h0_null.float()[None, :].expand(t_count, -1).clone()
+    return None, None, None
+
+
+def _ref_shadow_recur_step(
+    h_in: torch.Tensor,
+    route_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    *,
+    shared_w: list[torch.Tensor],
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    p_in_b: torch.Tensor,
+    e_emb: torch.Tensor,
+    film_g: torch.Tensor,
+    film_b: torch.Tensor,
+    w_router_dma: torch.Tensor,
+    q_dma_w: torch.Tensor,
+    q_dma_b: torch.Tensor,
+    s_prev: torch.Tensor | None,
+    kv_slots: dict[int, tuple[torch.Tensor, torch.Tensor]],
+    layer: int,
+    kv_slot_offset: int,
+    start_slot: int,
+    run_l0_gru: int,
+    l0_add_ctx: int,
+    inv_h_scale: float = 1.0,
+    gamma_dma: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pure-PyTorch FP32 reference for one ShadowRecurDepthAttn layer step."""
+    t_cnt = h_in.shape[0]
+    hf = h_in.float()
+    a_in = hf @ lora_a.float().T
+    e_in = (route_weights.float().unsqueeze(-1) * e_emb[route_ids.long()].float()).sum(dim=1)
+    u = (
+        inv_h_scale * (hf @ shared_w[0].float().T)
+        + a_in @ lora_b.float().T
+        + e_in @ shared_w[1].float().T
+        + p_in_b.float()
+    )
+
+    do_gru = (layer > 0) or (run_l0_gru != 0)
+    do_l0_add = (layer == 0) and (not do_gru) and (l0_add_ctx != 0)
+    if do_gru:
+        assert s_prev is not None
+        sn = _ref_rms_norm(s_prev, shared_w[2])
+        un = _ref_rms_norm(u, shared_w[3])
+        cat_su = torch.cat([sn, un], dim=-1)
+        z = torch.sigmoid(cat_su @ shared_w[4].float().T + shared_w[5].float())
+        r = torch.sigmoid(cat_su @ shared_w[6].float().T + shared_w[7].float())
+        cand = torch.nn.functional.silu(
+            torch.cat([r * sn, un], dim=-1) @ shared_w[8].float().T + shared_w[9].float()
+        )
+        s = (1.0 - z) * s_prev + z * cand
+    elif do_l0_add:
+        assert s_prev is not None
+        s = s_prev + u
+    else:
+        s = u
+
+    kv_slot = layer + kv_slot_offset
+    x_da = _ref_rms_norm(s, shared_w[10])
+    d_attn = shared_w[11].shape[0]
+    q = x_da @ shared_w[11].float().T
+    k = x_da @ shared_w[12][:d_attn].float().T
+    v = x_da @ shared_w[12][d_attn:].float().T
+    kv_slots[kv_slot] = (k, v)
+
+    qh = q.view(t_cnt, 4, 64)
+    ks = torch.stack([kv_slots[j][0].view(t_cnt, 4, 64) for j in range(start_slot, kv_slot + 1)], dim=0)
+    vs = torch.stack([kv_slots[j][1].view(t_cnt, 4, 64) for j in range(start_slot, kv_slot + 1)], dim=0)
+    scores = torch.einsum("thd,jthd->thj", qh, ks) * 0.125
+    probs = torch.softmax(scores, dim=-1)
+    attn = torch.einsum("thj,jthd->thd", probs, vs).reshape(t_cnt, d_attn)
+    cur = s + attn @ shared_w[13].float().T
+
+    for bi in range(4):
+        wi = 14 + bi * 6
+        xn = _ref_rms_norm(cur, shared_w[wi + 0])
+        xm = xn * (1.0 + film_g[bi].float()) + film_b[bi].float()
+        gate = torch.nn.functional.silu(xm @ shared_w[wi + 1].float().T + shared_w[wi + 2].float())
+        up = xm @ shared_w[wi + 3].float().T + shared_w[wi + 4].float()
+        cur = cur + (gate * up) @ shared_w[wi + 5].float().T
+
+    feat_dma = cur.to(torch.bfloat16)
+    logits_dma = gamma_dma * (hf @ w_router_dma.float().T) + feat_dma.float() @ q_dma_w.float().T + q_dma_b.float()
+    return s, feat_dma, logits_dma
+
+
+def test_tiered_moe_cuda_shadow_slot0_and_ctx_modes_parity(kernel_mod):
+    """Numerical parity for tiered_moe_shadow_init_ctx + Slot-0 depth attention across v1, has_ctx=0, and ctx_modes 0/1/2."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+    L, E, H, D, R_in, E_dim, D_attn, R_ctx, T = 6, 16, 64, 32, 16, 16, 256, 32, 3
+    slab_bytes = 4096
+    s_active = 4
+    vram_slots = 4 + L * 2
+    ram_slots = L * 6
+
+    gen_cpu = torch.Generator().manual_seed(2026)
+    disk_slabs = torch.randint(0, 256, (L * E, slab_bytes), dtype=torch.uint8, generator=gen_cpu)
+    control, device_pool, status_out, layer_weights, priority_order, state, _active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=128, completion_slots=512,
+    )
+    worker = _HostTransferWorker(
+        control=control,
+        device_pool=device_pool,
+        device_completions=state[1],
+        disk_slabs=disk_slabs,
+        host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=128,
+        completion_slots=512,
+        use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, L * E, L * E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+
+        torch.manual_seed(1337)
+
+        def _rand_bf16(shape, scale: float = 0.2) -> torch.Tensor:
+            return (torch.randn(shape, device=device) * scale).to(torch.bfloat16).contiguous()
+
+        shared_w = [
+            _rand_bf16((D, H), 0.15),         # 0: p_in
+            _rand_bf16((D, E_dim), 0.2),      # 1: e_up
+            _rand_bf16((D,), 0.2) + 1.0,      # 2: gru_ns
+            _rand_bf16((D,), 0.2) + 1.0,      # 3: gru_nu
+            _rand_bf16((D, 2 * D), 0.15),     # 4: gru_gz_w
+            _rand_bf16((D,), 0.1),            # 5: gru_gz_b
+            _rand_bf16((D, 2 * D), 0.15),     # 6: gru_gr_w
+            _rand_bf16((D,), 0.1),            # 7: gru_gr_b
+            _rand_bf16((D, 2 * D), 0.15),     # 8: gru_gc_w
+            _rand_bf16((D,), 0.1),            # 9: gru_gc_b
+            _rand_bf16((D,), 0.2) + 1.0,      # 10: da_nw
+            _rand_bf16((D_attn, D), 0.2),     # 11: da_qw
+            _rand_bf16((2 * D_attn, D), 0.2), # 12: da_kvw
+            _rand_bf16((D, D_attn), 0.15),    # 13: da_ow
+        ]
+        for _ in range(5):
+            shared_w.extend([
+                _rand_bf16((D,), 0.1) + 1.0,
+                _rand_bf16((D, D), 0.15), _rand_bf16((D,), 0.1),
+                _rand_bf16((D, D), 0.15), _rand_bf16((D,), 0.1),
+                _rand_bf16((D, D), 0.15),
+            ])
+        assert len(shared_w) == 44
+
+        layer_params = []
+        for _ in range(2):
+            layer_params.append(dict(
+                lora_a=_rand_bf16((R_in, H), 0.15),
+                lora_b=_rand_bf16((D, R_in), 0.2),
+                p_in_b=_rand_bf16((D,), 0.1),
+                e_emb=_rand_bf16((E, E_dim), 0.25),
+                film_g=_rand_bf16((4, D), 0.2),
+                film_b=_rand_bf16((4, D), 0.1),
+                w_router_dma=_rand_bf16((E, H), 0.15),
+                q_dma_w=_rand_bf16((E, D), 0.2),
+                q_dma_b=_rand_bf16((E,), 0.1),
+                h_in=_rand_bf16((T, H), 0.5),
+            ))
+
+        route_ids = torch.tensor([[0, 3], [2, 5], [1, 7]], dtype=torch.int32, device=device)
+        route_weights = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5]], dtype=torch.float32, device=device)
+        nv = torch.tensor([T], dtype=torch.int32, device=device)
+
+        ctx_in = _rand_bf16((T, H), 0.6)
+        ctx_norm_w = (_rand_bf16((H,), 0.2) + 1.0).to(torch.bfloat16)
+        ctx_fc1_w = _rand_bf16((R_ctx, H), 0.15)
+        ctx_fc1_b = _rand_bf16((R_ctx,), 0.1)
+        ctx_fc2_w = _rand_bf16((D, R_ctx), 0.2)
+        ctx_fc2_b = _rand_bf16((D,), 0.1)
+        ctx_h0_gate = _rand_bf16((D,), 0.4)
+        ctx_h0_null = _rand_bf16((D,), 0.3)
+
+        def _run_cuda_2layers(
+            *,
+            init_ctx: bool,
+            ctx_tensor: torch.Tensor | None,
+            ctx_mode: int,
+            h0_gate: torch.Tensor | None,
+            h0_null: torch.Tensor | None,
+            kv_slot_offset: int,
+            start_slot: int,
+            run_l0_gru: int,
+            l0_add_ctx: int,
+            poison_slot0: bool = False,
+        ):
+            feat_scratch = torch.zeros((2, 8, D), dtype=torch.bfloat16, device=device)
+            logits_scratch = torch.zeros((2 * 8 * E + 4 * 8 * D + 2 * 8 * 512,), dtype=torch.float32, device=device)
+            shadow_state = torch.zeros((8, D), dtype=torch.float32, device=device)
+            shadow_kv_cache = torch.zeros((L + 1, 2, 8, D_attn), dtype=torch.float32, device=device)
+            if poison_slot0:
+                shadow_kv_cache[0, 0].fill_(1e4)
+                shadow_kv_cache[0, 1].fill_(-1e4)
+
+            if init_ctx:
+                with torch.cuda.stream(compute_stream):
+                    mod.tiered_moe_shadow_init_ctx(
+                        state[0], state[2], ctx_tensor, nv,
+                        logits_scratch, shadow_state, shadow_kv_cache,
+                        ctx_norm_w, ctx_fc1_w, ctx_fc1_b, ctx_fc2_w, ctx_fc2_b,
+                        h0_gate, h0_null,
+                        shared_w[10], shared_w[12],
+                        ctx_mode, T,
+                    )
+                compute_stream.synchronize()
+
+            slot0_k = shadow_kv_cache[0, 0, :T].clone()
+            slot0_v = shadow_kv_cache[0, 1, :T].clone()
+            states_out, feats_out, logits_out = [], [], []
+            for l in (0, 1):
+                lp = layer_params[l]
+                with torch.cuda.stream(compute_stream):
+                    mod.tiered_moe_predict_shadow_recur_and_issue(
+                        *state,
+                        lp["h_in"], route_ids, route_weights, nv,
+                        feat_scratch, logits_scratch, shadow_state, shadow_kv_cache,
+                        shared_w,
+                        lp["lora_a"], lp["lora_b"], lp["p_in_b"], lp["e_emb"],
+                        lp["film_g"], lp["film_b"],
+                        lp["w_router_dma"], None, lp["q_dma_w"], lp["q_dma_b"],
+                        l, l + 2, 4,
+                        None, None, None, None, None, None,
+                        -1, 0,
+                        T, 0, 48, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0, 2,
+                        kv_slot_offset, start_slot,
+                        run_l0_gru if l == 0 else 0,
+                        l0_add_ctx if l == 0 else 0,
+                    )
+                compute_stream.synchronize()
+                worker.wait_idle()
+                states_out.append(shadow_state[:T].clone())
+                feats_out.append(feat_scratch[0, :T, :D].clone())
+                logits_out.append(logits_scratch[: T * E].view(T, E).clone())
+            return slot0_k, slot0_v, states_out, feats_out, logits_out
+
+        def _assert_matches_ref(
+            *,
+            init_ctx: bool,
+            ctx_tensor: torch.Tensor | None,
+            ctx_mode: int,
+            h0_gate: torch.Tensor | None,
+            h0_null: torch.Tensor | None,
+            kv_slot_offset: int,
+            start_slot: int,
+            run_l0_gru: int,
+            l0_add_ctx: int,
+            poison_slot0: bool = False,
+        ):
+            slot0_k, slot0_v, states, feats, logits = _run_cuda_2layers(
+                init_ctx=init_ctx, ctx_tensor=ctx_tensor, ctx_mode=ctx_mode,
+                h0_gate=h0_gate, h0_null=h0_null,
+                kv_slot_offset=kv_slot_offset, start_slot=start_slot,
+                run_l0_gru=run_l0_gru, l0_add_ctx=l0_add_ctx,
+                poison_slot0=poison_slot0,
+            )
+            kv_ref: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            s_ref = None
+            if init_ctx:
+                k0_ref, v0_ref, s_ref = _ref_shadow_init_ctx(
+                    ctx_tensor,
+                    ctx_norm_w=ctx_norm_w, ctx_fc1_w=ctx_fc1_w, ctx_fc1_b=ctx_fc1_b,
+                    ctx_fc2_w=ctx_fc2_w, ctx_fc2_b=ctx_fc2_b,
+                    ctx_h0_gate=h0_gate, ctx_h0_null=h0_null,
+                    da_nw=shared_w[10], da_kvw=shared_w[12],
+                    ctx_mode=ctx_mode, t_count=T,
+                )
+                if k0_ref is not None and v0_ref is not None:
+                    kv_ref[0] = (k0_ref, v0_ref)
+                    torch.testing.assert_close(slot0_k, k0_ref, atol=2e-3, rtol=2e-3)
+                    torch.testing.assert_close(slot0_v, v0_ref, atol=2e-3, rtol=2e-3)
+
+            for l in (0, 1):
+                lp = layer_params[l]
+                s_ref, feat_ref, logit_ref = _ref_shadow_recur_step(
+                    lp["h_in"], route_ids, route_weights,
+                    shared_w=shared_w,
+                    lora_a=lp["lora_a"], lora_b=lp["lora_b"], p_in_b=lp["p_in_b"], e_emb=lp["e_emb"],
+                    film_g=lp["film_g"], film_b=lp["film_b"],
+                    w_router_dma=lp["w_router_dma"], q_dma_w=lp["q_dma_w"], q_dma_b=lp["q_dma_b"],
+                    s_prev=s_ref, kv_slots=kv_ref,
+                    layer=l, kv_slot_offset=kv_slot_offset, start_slot=start_slot,
+                    run_l0_gru=run_l0_gru if l == 0 else 0,
+                    l0_add_ctx=l0_add_ctx if l == 0 else 0,
+                )
+                torch.testing.assert_close(states[l], s_ref, atol=3e-3, rtol=3e-3)
+                torch.testing.assert_close(feats[l].float(), feat_ref.float(), atol=2e-2, rtol=2e-2)
+                torch.testing.assert_close(logits[l], logit_ref, atol=2e-2, rtol=2e-2)
+            return states, feats, logits
+
+        v1_states, v1_feats, v1_logits = _assert_matches_ref(
+            init_ctx=False, ctx_tensor=None, ctx_mode=0, h0_gate=None, h0_null=None,
+            kv_slot_offset=0, start_slot=0, run_l0_gru=0, l0_add_ctx=0,
+        )
+        noctx_states, noctx_feats, noctx_logits = _assert_matches_ref(
+            init_ctx=False, ctx_tensor=None, ctx_mode=0, h0_gate=None, h0_null=None,
+            kv_slot_offset=1, start_slot=1, run_l0_gru=0, l0_add_ctx=0, poison_slot0=True,
+        )
+        for l in (0, 1):
+            assert torch.equal(noctx_states[l], v1_states[l])
+            assert torch.equal(noctx_feats[l], v1_feats[l])
+            assert torch.equal(noctx_logits[l], v1_logits[l])
+
+        _, _, m0_logits = _assert_matches_ref(
+            init_ctx=True, ctx_tensor=ctx_in, ctx_mode=0, h0_gate=None, h0_null=None,
+            kv_slot_offset=1, start_slot=0, run_l0_gru=0, l0_add_ctx=0,
+        )
+        assert not torch.allclose(m0_logits[0], v1_logits[0], atol=1e-3)
+
+        _assert_matches_ref(
+            init_ctx=True, ctx_tensor=ctx_in, ctx_mode=1, h0_gate=None, h0_null=ctx_h0_null,
+            kv_slot_offset=1, start_slot=0, run_l0_gru=1, l0_add_ctx=0,
+        )
+        _assert_matches_ref(
+            init_ctx=True, ctx_tensor=None, ctx_mode=1, h0_gate=None, h0_null=ctx_h0_null,
+            kv_slot_offset=1, start_slot=1, run_l0_gru=1, l0_add_ctx=0, poison_slot0=True,
+        )
+        _assert_matches_ref(
+            init_ctx=True, ctx_tensor=ctx_in, ctx_mode=2, h0_gate=ctx_h0_gate, h0_null=None,
+            kv_slot_offset=1, start_slot=0, run_l0_gru=0, l0_add_ctx=1,
+        )
+        zero_gate = torch.zeros((D,), dtype=torch.bfloat16, device=device)
+        ws_states, _, _ = _assert_matches_ref(
+            init_ctx=True, ctx_tensor=ctx_in, ctx_mode=2, h0_gate=zero_gate, h0_null=None,
+            kv_slot_offset=1, start_slot=0, run_l0_gru=0, l0_add_ctx=1,
+        )
+        assert torch.equal(ws_states[0], v1_states[0])
+
+        emb_in = _rand_bf16((T, H), 0.4)
+        fc1_w = _rand_bf16((R_ctx, H), 0.15)
+        fc1_ctx_w = _rand_bf16((R_ctx, H), 0.15)
+        fc1_b = _rand_bf16((R_ctx,), 0.1)
+        fc2_w = _rand_bf16((E, R_ctx), 0.2)
+        fc2_b = _rand_bf16((E,), 0.1)
+        w_router_e = _rand_bf16((E, H), 0.15)
+        gamma_e, gamma_ctx = 0.8, 0.35
+        feat_s = torch.zeros((2, 8, R_ctx), dtype=torch.bfloat16, device=device)
+        logits_s = torch.zeros((2 * 8 * E,), dtype=torch.float32, device=device)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_embed_prefetch(
+                *state,
+                emb_in, nv, feat_s, logits_s,
+                fc1_w, fc1_b, fc2_w, fc2_b,
+                w_router_e, None,
+                0, 0, 0, T, 0, 48,
+                gamma_e, 0.0, 0.0, 0, 2,
+                ctx_in, fc1_ctx_w, gamma_ctx,
+            )
+        compute_stream.synchronize()
+        feat_ref = torch.nn.functional.silu(
+            emb_in.float() @ fc1_w.float().T + ctx_in.float() @ fc1_ctx_w.float().T + fc1_b.float()
+        ).to(torch.bfloat16)
+        logits_ref = (
+            gamma_e * (emb_in.float() @ w_router_e.float().T)
+            + gamma_ctx * (ctx_in.float() @ w_router_e.float().T)
+            + feat_ref.float() @ fc2_w.float().T
+            + fc2_b.float()
+        )
+        torch.testing.assert_close(feat_s[0, :T, :R_ctx].float(), feat_ref.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(logits_s[: T * E].view(T, E), logits_ref, atol=2e-2, rtol=2e-2)
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_tiered_moe_cuda_ram_far_dma_and_live_tok_surv(kernel_mod):
+    """Verify 100%-RAM ram_far_dma and live tok_surv large-slab unlock (including inactive lane 0)."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+
+    L, E, H, D = 6, 16, 32, 32
+    slab_bytes, s_active = 4096, 4
+    vram_slots, ram_slots = 4 + L * 2, L * E
+    disk_slabs = torch.zeros((L * E, slab_bytes), dtype=torch.uint8)
+    control, device_pool, status_out, layer_weights, priority_order, state, _ = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
+        ring_capacity=128, completion_slots=512,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_slabs=disk_slabs, host_pool_bytes=ram_slots * slab_bytes,
+        ring_capacity=128, completion_slots=512, use_device_completions=True,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:], status_out, L, E, slab_bytes, L * E, L * E, s_active, s_active,
+            )
+        compute_stream.synchronize()
+        assert status_out.item() == 0
+
+        feat_scratch = torch.zeros((2, 8, D), dtype=torch.bfloat16, device=device)
+        logits_scratch = torch.zeros((2 * 8 * E + 4 * 8 * D + 2 * 8 * 512,), dtype=torch.float32, device=device)
+        tok_surv = torch.zeros((8,), dtype=torch.float32, device=device)
+        h_in = torch.ones((1, H), dtype=torch.bfloat16, device=device)
+        nv = torch.tensor([1], dtype=torch.int32, device=device)
+        w_zero = torch.zeros((E, H), dtype=torch.bfloat16, device=device)
+        fc1_w = torch.zeros((D, H), dtype=torch.bfloat16, device=device)
+        fc1_b = torch.zeros((D,), dtype=torch.bfloat16, device=device)
+        fc2_w = torch.zeros((E, D), dtype=torch.bfloat16, device=device)
+        fc2_b = torch.full((E,), -5.0, dtype=torch.bfloat16, device=device)
+        fc2_b[0] = 8.0
+        fc2_b[9] = 8.0
+
+        cmds0 = len(worker.commands_seen)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_embed_prefetch(
+                *state,
+                h_in, nv, feat_scratch, logits_scratch,
+                fc1_w, fc1_b, fc2_w, fc2_b, w_zero, None,
+                2, 0, 4, 1, 0, 48, 1.0, 2.0, 2.0, 1, 2,
+                None, None, 0.0, None, None, None, None, 1, tok_surv,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        cmds = worker.commands_seen[cmds0:]
+        assert any(op == OPCODE_HOST_TO_DEV and ext == 2 * E + 9 for op, ext, _, _ in cmds)
+        assert not any(op == OPCODE_DISK_TO_HOST for op, _, _, _ in cmds)
+    finally:
+        worker.stop()
+        control.close()
+
+    # Large slab (>= 2 MiB): live tok_surv[5]=0.85 unlocks token t=5 even when lane 0 is inactive (0.0).
+    L2, E2, H2, D2 = 2, 16, 32, 16
+    slab_lg = 2 * 1024 * 1024
+    disk_lg = torch.zeros((L2 * E2, slab_lg), dtype=torch.uint8)
+
+    def _run_large_slab(surv_vals):
+        ctrl, dpool, st_out, lw, po, st, _ = _alloc_harness(
+            device=device, L=L2, E=E2, slab_bytes=slab_lg, vram_slots=4 + L2 * 2, s_active=4,
+            ring_capacity=128, completion_slots=512,
+        )
+        wrk = _HostTransferWorker(
+            control=ctrl, device_pool=dpool, device_completions=st[1],
+            disk_slabs=disk_lg, host_pool_bytes=L2 * E2 * slab_lg,
+            ring_capacity=128, completion_slots=512, use_device_completions=True,
+        )
+        wrk.start()
+        try:
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_init(
+                    st[0], st[1], st[2], lw, po, *st[3:], st_out, L2, E2, slab_lg, L2 * E2, L2 * E2, 4, 4,
+                )
+            compute_stream.synchronize()
+            ts = torch.zeros((8,), dtype=torch.float32, device=device)
+            if surv_vals is not None:
+                with torch.cuda.stream(compute_stream):
+                    mod.tiered_moe_set_tok_surv(
+                        st[2], ts, torch.tensor(surv_vals, dtype=torch.float32, device=device),
+                        torch.tensor([len(surv_vals)], dtype=torch.int32, device=device),
+                    )
+            hx = torch.zeros((6, H2), dtype=torch.bfloat16, device=device)
+            hx[5, 0] = 2.0
+            f1w = torch.zeros((D2, H2), dtype=torch.bfloat16, device=device)
+            f1w[0, 0] = 2.0
+            f2w = torch.zeros((E2, D2), dtype=torch.bfloat16, device=device)
+            f2w[12, 0] = 6.0
+            f2b = torch.full((E2,), -6.0, dtype=torch.bfloat16, device=device)
+            f2b[0] = 6.0
+            f2b[1] = 6.0
+            c0 = len(wrk.commands_seen)
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_embed_prefetch(
+                    *st,
+                    hx, torch.tensor([6], dtype=torch.int32, device=device),
+                    torch.zeros((2, 8, D2), dtype=torch.bfloat16, device=device),
+                    torch.zeros((2 * 8 * E2 + 4 * 8 * D2 + 2 * 8 * 512,), dtype=torch.float32, device=device),
+                    f1w, torch.zeros((D2,), dtype=torch.bfloat16, device=device),
+                    f2w, f2b, torch.zeros((E2, H2), dtype=torch.bfloat16, device=device), None,
+                    0, 4, 0, 6, 0, 48, 0.0, 2.0, 2.0, 1, 2,
+                    None, None, 0.0, None, None, None, None, 1, ts,
+                )
+            compute_stream.synchronize()
+            wrk.wait_idle()
+            return [(op, ext) for op, ext, _, _ in wrk.commands_seen[c0:]]
+        finally:
+            wrk.stop()
+            ctrl.close()
+
+    assert not any(ext == 12 for _, ext in _run_large_slab(None))
+    assert any(op == OPCODE_HOST_TO_DEV and ext == 12 for op, ext in _run_large_slab([1.0, 0.95, 0.92, 0.90, 0.88, 0.85]))
+    assert any(op == OPCODE_HOST_TO_DEV and ext == 12 for op, ext in _run_large_slab([0.0, 0.95, 0.92, 0.90, 0.88, 0.85]))
+    assert not any(ext == 12 for _, ext in _run_large_slab([1.0, 0.95, 0.92, 0.90, 0.88, 0.0]))

@@ -95,6 +95,12 @@ def _op_demand_and_remap(
     tile_start: int,
     tile_end: int,
     cache_dir: str,
+    vram_slot_byte_off: torch.Tensor | None = None,
+    ram_slot_byte_off: torch.Tensor | None = None,
+    expert_rate_all: torch.Tensor | None = None,
+    rate_bytes: torch.Tensor | None = None,
+    num_rates: int = 1,
+    direct_p8_mode: int = 0,
 ) -> None:
     _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
         state_reads[0], state_reads[1], dir_meta,
@@ -108,6 +114,8 @@ def _op_demand_and_remap(
         out_local_ids, out_weights,
         active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
         layer, num_experts, s_active, tile_start, tile_end,
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
+        num_rates, direct_p8_mode,
     )
 
 
@@ -115,6 +123,38 @@ def _op_demand_and_remap(
 def _fake_demand_and_remap(
     dir_meta, state_reads, active_count, active_reads, route_ids, route_weights, num_valid_tokens,
     out_local_ids, out_weights, layer, num_experts, s_active, tile_start, tile_end, cache_dir,
+    vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
+    num_rates=1, direct_p8_mode=0,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_set_tok_surv",
+    mutates_args=("pred_tok",),
+)
+def _op_set_tok_surv(
+    dir_meta: torch.Tensor,
+    pred_tok: torch.Tensor,
+    pred_reads: list[torch.Tensor],
+    tok_surv_in: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
+    cache_dir: str,
+) -> None:
+    del pred_tok
+    if len(pred_reads) < 5:
+        return
+    _kernel_mod(cache_dir).tiered_moe_set_tok_surv(
+        dir_meta,
+        pred_reads[4],
+        tok_surv_in.contiguous() if tok_surv_in is not None else None,
+        num_valid_tokens,
+    )
+
+
+@_op_set_tok_surv.register_fake
+def _fake_set_tok_surv(
+    dir_meta, pred_tok, pred_reads, tok_surv_in, num_valid_tokens, cache_dir,
 ) -> None:
     pass
 
@@ -254,6 +294,11 @@ def _op_fork_direct_prefetch(
     max_bg_inflight: int,
     auxiliary_stream: int,
     cache_dir: str,
+    vram_slot_byte_off: torch.Tensor | None = None,
+    ram_slot_byte_off: torch.Tensor | None = None,
+    expert_rate_all: torch.Tensor | None = None,
+    rate_bytes: torch.Tensor | None = None,
+    num_rates: int = 1,
 ) -> None:
     del pred_tok, order_dep
     main = torch.cuda.current_stream(source.device)
@@ -280,6 +325,8 @@ def _op_fork_direct_prefetch(
             w_router_nvme, bias_nvme,
             tl_nvme if w_router_nvme is not None else -1, m_nvme,
             spec_width, is_sigmoid, max_bg_inflight,
+            vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
+            pred_reads[4] if len(pred_reads) >= 5 else None,
         )
 
 
@@ -289,6 +336,47 @@ def _fake_fork_direct_prefetch(
     w_router_dma, bias_dma, w_router_nvme, bias_nvme,
     tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     auxiliary_stream, cache_dir,
+    vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
+    num_rates=1,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_shadow_init_ctx",
+    mutates_args=("pred_tok",),
+)
+def _op_shadow_init_ctx(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    pred_tok: torch.Tensor,
+    pred_reads: list[torch.Tensor],
+    draft_ctx: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor | None,
+    ctx_weights: list[torch.Tensor | None],
+    da_nw: torch.Tensor,
+    da_kvw: torch.Tensor,
+    ctx_mode: int,
+    t_cap: int,
+    cache_dir: str,
+) -> None:
+    del pred_tok
+    _kernel_mod(cache_dir).tiered_moe_shadow_init_ctx(
+        state_reads[0], dir_meta,
+        draft_ctx.contiguous() if draft_ctx is not None else None,
+        num_valid_tokens,
+        pred_reads[0], pred_reads[1], pred_reads[2],
+        ctx_weights[0], ctx_weights[1], ctx_weights[2], ctx_weights[3], ctx_weights[4],
+        ctx_weights[5], ctx_weights[6],
+        da_nw, da_kvw,
+        ctx_mode, t_cap,
+    )
+
+
+@_op_shadow_init_ctx.register_fake
+def _fake_shadow_init_ctx(
+    dir_meta, state_reads, pred_tok, pred_reads, draft_ctx, num_valid_tokens,
+    ctx_weights, da_nw, da_kvw, ctx_mode, t_cap, cache_dir,
 ) -> None:
     pass
 
@@ -332,6 +420,15 @@ def _op_fork_predict_shadow_recur(
     top_k_margin: int,
     auxiliary_stream: int,
     cache_dir: str,
+    kv_slot_offset: int = 0,
+    start_slot: int = 0,
+    run_l0_gru: int = 0,
+    l0_add_ctx: int = 0,
+    vram_slot_byte_off: torch.Tensor | None = None,
+    ram_slot_byte_off: torch.Tensor | None = None,
+    expert_rate_all: torch.Tensor | None = None,
+    rate_bytes: torch.Tensor | None = None,
+    num_rates: int = 1,
 ) -> None:
     del order_dep
     main = torch.cuda.current_stream(source.device)
@@ -369,6 +466,9 @@ def _op_fork_predict_shadow_recur(
             cal_alpha_dma, cal_beta_dma,
             cal_alpha_nvme, cal_beta_nvme,
             use_calibrated, top_k_margin,
+            kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx,
+            vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
+            pred_reads[4] if len(pred_reads) >= 5 else None,
         )
 
 
@@ -379,6 +479,9 @@ def _fake_fork_predict_shadow_recur(
     layer, tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     inv_h_scale, gamma_dma, gamma_nvme, cal_alpha_dma, cal_beta_dma, cal_alpha_nvme, cal_beta_nvme,
     use_calibrated, top_k_margin, auxiliary_stream, cache_dir,
+    kv_slot_offset=0, start_slot=0, run_l0_gru=0, l0_add_ctx=0,
+    vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
+    num_rates=1,
 ) -> None:
     pass
 
@@ -415,6 +518,15 @@ def _op_fork_predict_shadow_recur_handle(
     top_k_margin: int,
     auxiliary_stream: int,
     cache_dir: str,
+    kv_slot_offset: int = 0,
+    start_slot: int = 0,
+    run_l0_gru: int = 0,
+    l0_add_ctx: int = 0,
+    vram_slot_byte_off: torch.Tensor | None = None,
+    ram_slot_byte_off: torch.Tensor | None = None,
+    expert_rate_all: torch.Tensor | None = None,
+    rate_bytes: torch.Tensor | None = None,
+    num_rates: int = 1,
 ) -> None:
     (
         inv_h_scale,
@@ -460,6 +572,9 @@ def _op_fork_predict_shadow_recur_handle(
             cal_alpha_dma, cal_beta_dma,
             cal_alpha_nvme, cal_beta_nvme,
             use_calibrated, top_k_margin,
+            kv_slot_offset, start_slot, run_l0_gru, l0_add_ctx,
+            vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
+            pred_reads[4] if len(pred_reads) >= 5 else None,
         )
 
 
@@ -469,6 +584,9 @@ def _fake_fork_predict_shadow_recur_handle(
     order_dep, shared_weights, layer_weights, w_router_dma, bias_dma, w_router_nvme, bias_nvme,
     layer, tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     pred_params_handle, top_k_margin, auxiliary_stream, cache_dir,
+    kv_slot_offset=0, start_slot=0, run_l0_gru=0, l0_add_ctx=0,
+    vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
+    num_rates=1,
 ) -> None:
     pass
 
@@ -741,6 +859,14 @@ def _op_embed_prefetch(
     use_calibrated: int,
     top_k_margin: int,
     cache_dir: str,
+    draft_ctx: torch.Tensor | None = None,
+    fc1_ctx_w: torch.Tensor | None = None,
+    gamma_ctx: float = 0.0,
+    vram_slot_byte_off: torch.Tensor | None = None,
+    ram_slot_byte_off: torch.Tensor | None = None,
+    expert_rate_all: torch.Tensor | None = None,
+    rate_bytes: torch.Tensor | None = None,
+    num_rates: int = 1,
 ) -> None:
     _kernel_mod(cache_dir).tiered_moe_embed_prefetch(
         state_reads[0], state_reads[1], dir_meta,
@@ -755,6 +881,11 @@ def _op_embed_prefetch(
         w_router_tgt, bias_tgt,
         target_layer, m_dma, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
         gamma_e, cal_alpha, cal_beta, use_calibrated, top_k_margin,
+        draft_ctx.contiguous() if draft_ctx is not None else None,
+        fc1_ctx_w,
+        gamma_ctx,
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates,
+        pred_reads[4] if len(pred_reads) >= 5 else None,
     )
 
 
@@ -764,5 +895,50 @@ def _fake_embed_prefetch(
     fc1_w, fc1_b, fc2_w, fc2_b, w_router_tgt, bias_tgt,
     target_layer, m_dma, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     gamma_e, cal_alpha, cal_beta, use_calibrated, top_k_margin, cache_dir,
+    draft_ctx=None, fc1_ctx_w=None, gamma_ctx=0.0,
+    vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
+    num_rates=1,
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_wait_and_bind_p8",
+    mutates_args=("dir_meta", "layer_w13_base_upload", "layer_w2_base", "local_ids_dep"),
+)
+def _op_wait_and_bind_p8(
+    dir_meta: torch.Tensor,
+    state_reads: list[torch.Tensor],
+    active_count: torch.Tensor,
+    active_reads: list[torch.Tensor],
+    vram_slot_byte_off: torch.Tensor,
+    expert_rate_all: torch.Tensor,
+    rate_bytes: torch.Tensor,
+    layer_w13_base_upload: torch.Tensor,
+    layer_w2_base: torch.Tensor,
+    local_ids_dep: torch.Tensor,
+    pred_order_dep: torch.Tensor,
+    layer: int,
+    num_experts: int,
+    cache_dir: str,
+) -> None:
+    del local_ids_dep, pred_order_dep
+    _kernel_mod(cache_dir).tiered_moe_wait_and_bind_p8(
+        state_reads[0], state_reads[1], dir_meta,
+        state_reads[2], state_reads[3], state_reads[4], state_reads[5],
+        state_reads[8], state_reads[9],
+        state_reads[12], state_reads[15], state_reads[17], state_reads[19],
+        active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
+        vram_slot_byte_off, expert_rate_all, rate_bytes,
+        layer_w13_base_upload, layer_w2_base,
+        layer, num_experts,
+    )
+
+
+@_op_wait_and_bind_p8.register_fake
+def _fake_wait_and_bind_p8(
+    dir_meta, state_reads, active_count, active_reads, vram_slot_byte_off, expert_rate_all, rate_bytes,
+    layer_w13_base_upload, layer_w2_base, local_ids_dep, pred_order_dep,
+    layer, num_experts, cache_dir,
 ) -> None:
     pass
