@@ -35,6 +35,34 @@ _REPLICATED_TENSORS = (
     "expert_slot_u16",
 )
 _RATE_CODES = {"k2": 0, "p25": 1, "k3": 2, "k4": 3, "k5": 4}
+_RATE_TILE_U32 = {"k2": 16, "p25": 20, "k3": 24, "k4": 32, "k5": 40}
+_DEFAULT_RATE_ORDER = ("k2", "p25", "k3", "k4", "k5")
+
+
+@dataclass(frozen=True)
+class TrellisMxStridedField3D:
+    """2D/3D strided scatter field matching Helios ``core.proto`` ``StridedField`` fields 1-8."""
+
+    allocation: str
+    destination_offset: int
+    destination_stride: int
+    source_offset: int
+    nbytes: int
+    inner_count: int = 1
+    inner_source_stride: int = 0
+    inner_destination_stride: int = 0
+
+
+@dataclass(frozen=True)
+class TrellisMxStridedInit3D:
+    """One per-(shard, rate) strided initializer referencing a rate-grouped canonical LCM shard."""
+
+    shard_index: int
+    rate: str
+    source_offset: int
+    record_stride: int
+    record_count: int
+    fields: tuple[TrellisMxStridedField3D, ...]
 
 
 @dataclass(frozen=True)
@@ -220,23 +248,60 @@ def _expand_rank_scales(
     return w13, w2
 
 
-def merge_tp2_layer_to_tp1(
+def _slice_tp2_pair_along_dim(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    dim: int,
+    start: int,
+    end: int,
+    split: int,
+) -> torch.Tensor:
+    """Extract contiguous range ``[start, end)`` across concatenated TP=2 halves ``(a, b)`` along ``dim``."""
+    parts: list[torch.Tensor] = []
+    if start < split:
+        lo0 = start
+        hi0 = min(end, split)
+        if hi0 > lo0:
+            parts.append(a.narrow(dim, lo0, hi0 - lo0))
+    if end > split:
+        lo1 = max(start, split) - split
+        hi1 = end - split
+        if hi1 > lo1:
+            parts.append(b.narrow(dim, lo1, hi1 - lo1))
+    if len(parts) == 1:
+        return parts[0].contiguous()
+    return torch.cat(parts, dim=dim).contiguous()
+
+
+def reshard_tp2_layer(
     tensors_0: Mapping[str, torch.Tensor],
     meta_0: Mapping[str, str],
     tensors_1: Mapping[str, torch.Tensor],
     meta_1: Mapping[str, str],
     *,
+    target_world_size: int,
+    target_rank: int,
     layer: int,
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-    """Losslessly merge a TP=2 (rank 0, rank 1) TrellisMX sidecar pair into one TP=1 layer payload."""
+    """Losslessly reshard a canonical TP=2 ``(rank 0, rank 1)`` TrellisMX layer to any target ``(W, r)``.
+
+    Supports every divisor ``W`` of ``global_intermediate = 2 * local2`` whose shard width
+    ``local_target = global_intermediate // W`` is divisible by 32 (covering ``W in (1, 2, 3, 4, 6)``
+    for DeepSeek-V4.1's ``I = 2304``). Emits ``scale_storage="ue8m0"`` matching ``b12x`` ``tp2_merge``.
+    """
+    if target_world_size <= 0 or not (0 <= target_rank < target_world_size):
+        raise ValueError(
+            f"invalid target TP geometry: target_world_size={target_world_size}, target_rank={target_rank}"
+        )
     for label, meta, expected_rank in (("rank 0", meta_0, "0"), ("rank 1", meta_1, "1")):
         tp_val = meta.get("tp_size", meta.get("world_size"))
         if tp_val != "2":
-            raise ValueError(f"TP=2->TP=1 merge requires tp_size='2' on {label}, got {tp_val!r}")
+            raise ValueError(f"TP=2 reshard requires tp_size='2' on {label}, got {tp_val!r}")
         if meta.get("rank") != expected_rank:
-            raise ValueError(f"TP=2->TP=1 merge expected rank {expected_rank!r} on {label}, got {meta.get('rank')!r}")
+            raise ValueError(f"TP=2 reshard expected rank {expected_rank!r} on {label}, got {meta.get('rank')!r}")
         if meta.get("layer") != str(layer):
-            raise ValueError(f"TP=2->TP=1 merge expected layer {layer!r} on {label}, got {meta.get('layer')!r}")
+            raise ValueError(f"TP=2 reshard expected layer {layer!r} on {label}, got {meta.get('layer')!r}")
 
     experts = int(meta_0["num_experts"])
     hidden = int(meta_0["hidden_size"])
@@ -246,49 +311,79 @@ def merge_tp2_layer_to_tp1(
         or int(meta_1["hidden_size"]) != hidden
         or int(meta_1["local_intermediate_size"]) != local2
     ):
-        raise ValueError(f"TP=2->TP=1 merge geometry mismatch across ranks at layer {layer}")
-    local1 = 2 * local2
+        raise ValueError(f"TP=2 reshard geometry mismatch across ranks at layer {layer}")
 
-    merged: dict[str, torch.Tensor] = {}
+    global_inter = 2 * local2
+    if global_inter % target_world_size != 0:
+        raise ValueError(
+            f"global_intermediate={global_inter} is not divisible by target_world_size={target_world_size}"
+        )
+    local_target = global_inter // target_world_size
+    if local_target % 32 != 0:
+        raise ValueError(
+            f"target local_intermediate={local_target} must be divisible by 32 for UE8M0 & trellis tiles"
+        )
+    col_start = target_rank * local_target
+    col_end = col_start + local_target
+
+    out: dict[str, torch.Tensor] = {}
     for name in _REPLICATED_TENSORS:
         in0, in1 = name in tensors_0, name in tensors_1
         if in0 != in1:
-            raise ValueError(f"TP=2->TP=1 pair disagrees on presence of {name!r} at layer {layer}")
+            raise ValueError(f"TP=2 pair disagrees on presence of {name!r} at layer {layer}")
         if not in0:
             continue
         ta = tensors_0[name].detach().cpu().contiguous()
         tb = tensors_1[name].detach().cpu().contiguous()
         if ta.dtype != tb.dtype or ta.shape != tb.shape or not torch.equal(ta, tb):
             raise ValueError(f"replicated tensor {name!r} differs across TP=2 ranks at layer {layer}")
-        merged[name] = ta
+        out[name] = ta
 
     inter0 = tensors_0["intermediate_scales_fp16"].detach().cpu().contiguous()
     inter1 = tensors_1["intermediate_scales_fp16"].detach().cpu().contiguous()
     if tuple(inter0.shape) != (experts, 3 * local2) or tuple(inter1.shape) != (experts, 3 * local2):
         raise ValueError(f"unexpected intermediate_scales_fp16 shape at layer {layer}: {inter0.shape} vs {inter1.shape}")
-    merged["intermediate_scales_fp16"] = (
-        torch.cat((inter0.reshape(experts, 3, local2), inter1.reshape(experts, 3, local2)), dim=2)
-        .reshape(experts, 3 * local1)
+    out["intermediate_scales_fp16"] = (
+        _slice_tp2_pair_along_dim(
+            inter0.reshape(experts, 3, local2),
+            inter1.reshape(experts, 3, local2),
+            dim=2,
+            start=col_start,
+            end=col_end,
+            split=local2,
+        )
+        .reshape(experts, 3 * local_target)
         .contiguous()
     )
 
     w13_s0, w2_s0 = _expand_rank_scales(tensors_0, meta_0, experts=experts, hidden=hidden, local=local2)
     w13_s1, w2_s1 = _expand_rank_scales(tensors_1, meta_1, experts=experts, hidden=hidden, local=local2)
-    merged["w13_scale_ue8m0"] = (
-        torch.cat(
-            (
-                w13_s0.reshape(experts, 2, local2, hidden // 32),
-                w13_s1.reshape(experts, 2, local2, hidden // 32),
-            ),
+    out["w13_scale_ue8m0"] = (
+        _slice_tp2_pair_along_dim(
+            w13_s0.reshape(experts, 2, local2, hidden // 32),
+            w13_s1.reshape(experts, 2, local2, hidden // 32),
             dim=2,
+            start=col_start,
+            end=col_end,
+            split=local2,
         )
-        .reshape(experts, 2 * local1, hidden // 32)
+        .reshape(experts, 2 * local_target, hidden // 32)
         .contiguous()
     )
-    merged["w2_scale_ue8m0"] = torch.cat((w2_s0, w2_s1), dim=2).contiguous()
+    out["w2_scale_ue8m0"] = _slice_tp2_pair_along_dim(
+        w2_s0,
+        w2_s1,
+        dim=2,
+        start=col_start // 32,
+        end=col_end // 32,
+        split=local2 // 32,
+    )
 
-    rates_u8 = merged["expert_rate_u8"]
+    rates_u8 = out["expert_rate_u8"]
     rate_set = [r.strip() for r in meta_0.get("rate_set", "k2,p25,k3,k4").split(",") if r.strip()]
+    tile_start = col_start // 16
+    tile_end = col_end // 16
+    tile_split = local2 // 16
     for rate in rate_set:
         code = _RATE_CODES[rate]
         count = int((rates_u8 == code).sum().item())
@@ -300,22 +395,264 @@ def merge_tp2_layer_to_tp1(
         b13 = tensors_1[k13].detach().cpu().contiguous()
         a2 = tensors_0[k2].detach().cpu().contiguous()
         b2 = tensors_1[k2].detach().cpu().contiguous()
-        merged[k13] = torch.cat((a13, b13), dim=3).contiguous()
-        merged[k2] = torch.cat((a2, b2), dim=1).contiguous()
+        out[k13] = _slice_tp2_pair_along_dim(a13, b13, dim=3, start=tile_start, end=tile_end, split=tile_split)
+        out[k2] = _slice_tp2_pair_along_dim(a2, b2, dim=1, start=tile_start, end=tile_end, split=tile_split)
 
-    merged_meta = {
+    out_meta = {
         k: str(v)
         for k, v in meta_0.items()
         if not k.startswith("sha256_") and k != "csf_encoding"
     }
-    merged_meta["tp_size"] = "1"
-    merged_meta["world_size"] = "1"
-    merged_meta["rank"] = "0"
-    merged_meta["local_intermediate_size"] = str(local1)
-    merged_meta["scale_storage"] = "ue8m0"
+    out_meta["tp_size"] = str(target_world_size)
+    out_meta["world_size"] = str(target_world_size)
+    out_meta["rank"] = str(target_rank)
+    out_meta["local_intermediate_size"] = str(local_target)
+    out_meta["scale_storage"] = "ue8m0"
     if "weight_payload_bits" in meta_0:
-        merged_meta["weight_payload_bits"] = str(int(meta_0["weight_payload_bits"]) * 2)
-    return merged, merged_meta
+        bits_rank2 = int(meta_0["weight_payload_bits"])
+        total_bits = bits_rank2 * 2
+        if total_bits % target_world_size == 0:
+            out_meta["weight_payload_bits"] = str(total_bits // target_world_size)
+    return out, out_meta
+
+
+def merge_tp2_layer_to_tp1(
+    tensors_0: Mapping[str, torch.Tensor],
+    meta_0: Mapping[str, str],
+    tensors_1: Mapping[str, torch.Tensor],
+    meta_1: Mapping[str, str],
+    *,
+    layer: int,
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Losslessly merge a TP=2 (rank 0, rank 1) TrellisMX sidecar pair into one TP=1 layer payload."""
+    return reshard_tp2_layer(
+        tensors_0,
+        meta_0,
+        tensors_1,
+        meta_1,
+        target_world_size=1,
+        target_rank=0,
+        layer=layer,
+    )
+
+
+def trellismx_lcm_atom_bytes(
+    rate: str,
+    *,
+    hidden: int,
+    global_intermediate: int,
+    lcm_shards: int,
+) -> tuple[int, int]:
+    """Return ``(half_atom_bytes, atom_bytes)`` for one ``[gate, up, down]`` LCM canonical atom."""
+    if rate not in _RATE_TILE_U32:
+        raise ValueError(f"unsupported TrellisMX rate {rate!r}")
+    if lcm_shards <= 0 or global_intermediate % lcm_shards != 0:
+        raise ValueError(
+            f"global_intermediate={global_intermediate} must be divisible by lcm_shards={lcm_shards}"
+        )
+    atom_inter = global_intermediate // lcm_shards
+    if hidden % 16 != 0 or atom_inter % 16 != 0:
+        raise ValueError(
+            f"TrellisMX LCM atoms require 16-aligned tiles; got hidden={hidden}, atom_inter={atom_inter}"
+        )
+    tile_bytes = 4 * _RATE_TILE_U32[rate]
+    half_atom_bytes = (hidden // 16) * (atom_inter // 16) * tile_bytes
+    return half_atom_bytes, 3 * half_atom_bytes
+
+
+def pack_trellismx_lcm_atoms(
+    tensors: Mapping[str, torch.Tensor],
+    meta: Mapping[str, str],
+    *,
+    lcm_shards: int,
+    align_bytes: int = 4096,
+) -> tuple[dict[int, torch.Tensor], dict[str, tuple[int, int, int]]]:
+    """Slice one TP-rank (or TP=1 full) TrellisMX layer into canonical rate-grouped LCM shard slabs.
+
+    Each returned shard ``s`` (for the ``C = lcm_shards // src_tp`` canonical shards owned by ``rank``)
+    is a flat contiguous ``uint8`` tensor grouped contiguously by rate in ``meta["rate_set"]`` order.
+    Within each rate group, expert slot ``j`` stores ``[gate_atom | up_atom | down_atom]`` with
+    exact ``align_bytes`` (4 KiB) alignment and zero padding.
+
+    Returns ``(shard_bytes, rate_layout)`` where ``rate_layout[rate] = (source_offset, atom_bytes, count)``.
+    """
+    src_tp = int(meta.get("tp_size", meta.get("world_size", "1")))
+    src_rank = int(meta.get("rank", "0"))
+    hidden = int(meta["hidden_size"])
+    local_inter = int(meta["local_intermediate_size"])
+    global_inter = local_inter * src_tp
+    if lcm_shards <= 0 or lcm_shards % src_tp != 0:
+        raise ValueError(f"lcm_shards={lcm_shards} must be a positive multiple of source tp_size={src_tp}")
+    if not (0 <= src_rank < src_tp):
+        raise ValueError(f"source rank={src_rank} out of range for source tp_size={src_tp}")
+
+    chunks_per_rank = lcm_shards // src_tp
+    atom_inter = global_inter // lcm_shards
+    atom_tiles = atom_inter // 16
+    rates_u8 = tensors["expert_rate_u8"].detach().cpu().contiguous()
+    rate_set = [r.strip() for r in meta.get("rate_set", "k2,p25,k3,k4").split(",") if r.strip()]
+
+    shard_ids = [src_rank * chunks_per_rank + c for c in range(chunks_per_rank)]
+    shard_parts: dict[int, list[torch.Tensor]] = {sid: [] for sid in shard_ids}
+    rate_layout: dict[str, tuple[int, int, int]] = {}
+    running_offset = 0
+
+    for rate in rate_set:
+        code = _RATE_CODES[rate]
+        count = int((rates_u8 == code).sum().item())
+        if count == 0:
+            continue
+        half_atom_bytes, atom_bytes = trellismx_lcm_atom_bytes(
+            rate,
+            hidden=hidden,
+            global_intermediate=global_inter,
+            lcm_shards=lcm_shards,
+        )
+        if align_bytes > 0 and (atom_bytes % align_bytes) != 0:
+            raise ValueError(
+                f"TrellisMX LCM atom for rate={rate!r} (M={lcm_shards}) is {atom_bytes} B, "
+                f"not aligned to {align_bytes} B"
+            )
+        w13 = tensors[f"w13_trellis_{rate}"].detach().cpu().contiguous()
+        w2 = tensors[f"w2_trellis_{rate}"].detach().cpu().contiguous()
+        tile_i16 = 2 * _RATE_TILE_U32[rate]
+        expected_w13 = (2, count, hidden // 16, local_inter // 16, tile_i16)
+        expected_w2 = (count, local_inter // 16, hidden // 16, tile_i16)
+        if tuple(w13.shape) != expected_w13:
+            raise ValueError(f"w13_trellis_{rate} expected {expected_w13}, got {tuple(w13.shape)}")
+        if tuple(w2.shape) != expected_w2:
+            raise ValueError(f"w2_trellis_{rate} expected {expected_w2}, got {tuple(w2.shape)}")
+
+        rate_layout[rate] = (running_offset, atom_bytes, count)
+        running_offset += count * atom_bytes
+
+        for c, sid in enumerate(shard_ids):
+            t0 = c * atom_tiles
+            gate_c = w13[0, :, :, t0 : t0 + atom_tiles, :].contiguous().view(torch.uint8).reshape(count, half_atom_bytes)
+            up_c = w13[1, :, :, t0 : t0 + atom_tiles, :].contiguous().view(torch.uint8).reshape(count, half_atom_bytes)
+            down_c = w2[:, t0 : t0 + atom_tiles, :, :].contiguous().view(torch.uint8).reshape(count, half_atom_bytes)
+            packed = torch.cat((gate_c, up_c, down_c), dim=1).reshape(-1).contiguous()
+            shard_parts[sid].append(packed)
+
+    shard_bytes = {
+        sid: (torch.cat(parts, dim=0).contiguous() if parts else torch.empty((0,), dtype=torch.uint8))
+        for sid, parts in shard_parts.items()
+    }
+    return shard_bytes, rate_layout
+
+
+def build_trellismx_lcm_strided_initializers(
+    *,
+    hidden: int,
+    global_intermediate: int,
+    world_size: int,
+    rank: int,
+    lcm_shards: int,
+    rate_counts: Mapping[str, int],
+    rate_source_offsets: Mapping[str, int],
+    rate_order: tuple[str, ...] = _DEFAULT_RATE_ORDER,
+    w13_alloc: str = "w13_stream",
+    w2_alloc: str = "w2_stream",
+) -> tuple[TrellisMxStridedInit3D, ...]:
+    """Build exact 2D/3D ``StridedInitializer`` descriptors reassembling resident P8 streams from LCM atoms.
+
+    - ``w2_stream`` uses pure 2D strided scatters (``inner_count=1``) because TP sharding is outer along ``I``.
+    - ``w13_stream`` uses pure 2D when ``C == 1`` and 3D strided scatters (``inner_count = hidden // 16``)
+      when ``C = lcm_shards // world_size > 1`` so ``cuMemcpy2DAsync_v2`` interleaves ``N_tiles`` directly
+      into the exact final P8 execution layout with zero startup repack kernel.
+    """
+    if world_size <= 0 or not (0 <= rank < world_size):
+        raise ValueError(f"invalid (world_size={world_size}, rank={rank})")
+    if lcm_shards <= 0 or lcm_shards % world_size != 0:
+        raise ValueError(f"lcm_shards={lcm_shards} must be divisible by world_size={world_size}")
+
+    chunks_per_rank = lcm_shards // world_size
+    atom_inter = global_intermediate // lcm_shards
+    k_tiles = hidden // 16
+    atom_n_tiles = atom_inter // 16
+
+    w13_cursor = 0
+    w2_cursor = 0
+    specs: list[TrellisMxStridedInit3D] = []
+
+    for rate in rate_order:
+        count = int(rate_counts.get(rate, 0))
+        if count <= 0:
+            continue
+        half_atom_bytes, atom_bytes = trellismx_lcm_atom_bytes(
+            rate,
+            hidden=hidden,
+            global_intermediate=global_intermediate,
+            lcm_shards=lcm_shards,
+        )
+        tile_bytes = 4 * _RATE_TILE_U32[rate]
+        row_bytes = atom_n_tiles * tile_bytes
+        half_local_bytes = chunks_per_rank * half_atom_bytes
+        gate_base = w13_cursor
+        up_base = w13_cursor + count * half_local_bytes
+        w2_base = w2_cursor
+        src_offset = int(rate_source_offsets[rate])
+
+        for c in range(chunks_per_rank):
+            sid = rank * chunks_per_rank + c
+            if chunks_per_rank == 1:
+                gate_field = TrellisMxStridedField3D(
+                    allocation=w13_alloc,
+                    destination_offset=gate_base,
+                    destination_stride=half_local_bytes,
+                    source_offset=0,
+                    nbytes=half_atom_bytes,
+                )
+                up_field = TrellisMxStridedField3D(
+                    allocation=w13_alloc,
+                    destination_offset=up_base,
+                    destination_stride=half_local_bytes,
+                    source_offset=half_atom_bytes,
+                    nbytes=half_atom_bytes,
+                )
+            else:
+                gate_field = TrellisMxStridedField3D(
+                    allocation=w13_alloc,
+                    destination_offset=gate_base + c * row_bytes,
+                    destination_stride=half_local_bytes,
+                    source_offset=0,
+                    nbytes=row_bytes,
+                    inner_count=k_tiles,
+                    inner_source_stride=row_bytes,
+                    inner_destination_stride=chunks_per_rank * row_bytes,
+                )
+                up_field = TrellisMxStridedField3D(
+                    allocation=w13_alloc,
+                    destination_offset=up_base + c * row_bytes,
+                    destination_stride=half_local_bytes,
+                    source_offset=half_atom_bytes,
+                    nbytes=row_bytes,
+                    inner_count=k_tiles,
+                    inner_source_stride=row_bytes,
+                    inner_destination_stride=chunks_per_rank * row_bytes,
+                )
+            down_field = TrellisMxStridedField3D(
+                allocation=w2_alloc,
+                destination_offset=w2_base + c * half_atom_bytes,
+                destination_stride=half_local_bytes,
+                source_offset=2 * half_atom_bytes,
+                nbytes=half_atom_bytes,
+            )
+            specs.append(
+                TrellisMxStridedInit3D(
+                    shard_index=sid,
+                    rate=rate,
+                    source_offset=src_offset,
+                    record_stride=atom_bytes,
+                    record_count=count,
+                    fields=(gate_field, up_field, down_field),
+                )
+            )
+
+        w13_cursor += 2 * count * half_local_bytes
+        w2_cursor += count * half_local_bytes
+
+    return tuple(specs)
 
 
 def load_trellismx_layer_payload(

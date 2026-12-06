@@ -21,11 +21,15 @@ from hyperflare_recipes.recipes.deepseek41.recipe import (
 )
 from hyperflare_recipes.recipes.deepseek41.trellismx import (
     TRELLISMX_PREDICTOR_MODEL_TAG,
+    build_trellismx_lcm_strided_initializers,
     decode_row_base_csf_plane,
     has_trellismx_p8_attachment,
     load_trellismx_layer_payload,
     merge_tp2_layer_to_tp1,
+    pack_trellismx_lcm_atoms,
+    reshard_tp2_layer,
     resolve_trellismx_source,
+    trellismx_lcm_atom_bytes,
     trellismx_predictor_model_tag,
 )
 from ignition.parameters import ParameterContext
@@ -62,7 +66,8 @@ def _write_synthetic_sidecar_dir(
     sub.mkdir(parents=True, exist_ok=True)
     gen = torch.Generator().manual_seed(seed)
     h_tiles, i_tiles = hidden // 16, local_inter // 16
-    rates_list = ["k2", "p25", "k3", "k4"][:experts]
+    rates_cycle = ("k2", "p25", "k3", "k4")
+    rates_list = [rates_cycle[e % len(rates_cycle)] for e in range(experts)]
     rate_code = {"k2": 0, "p25": 1, "k3": 2, "k4": 3}
     tile_i16 = {"k2": 32, "p25": 40, "k3": 48, "k4": 64}
     rates_u8 = torch.tensor([rate_code[r] for r in rates_list], dtype=torch.uint8)
@@ -305,3 +310,228 @@ def test_deepseek_weight_loader_requires_layer_for_trellismx():
     loader.trellismx_source = SimpleNamespace(root_dir=Path("/tmp"))
     with pytest.raises(ValueError, match="requires layer index"):
         loader.load_experts([], (0, 1152), layer=None, draft=False)
+
+
+def test_ds41_trellismx_lcm_atom_4kib_alignment_zero_padding():
+    """DS4.1 production geometry (H=5120, I=2304) has exact 4 KiB alignment across M in {1,2,3,4,6,12}."""
+    expected_m4 = {"k2": 540 * 4096, "p25": 675 * 4096, "k3": 810 * 4096, "k4": 1080 * 4096}
+    expected_m6 = {"k2": 360 * 4096, "p25": 450 * 4096, "k3": 540 * 4096, "k4": 720 * 4096}
+    expected_m12 = {"k2": 180 * 4096, "p25": 225 * 4096, "k3": 270 * 4096, "k4": 360 * 4096}
+
+    for m in (1, 2, 3, 4, 6, 12):
+        for rate in ("k2", "p25", "k3", "k4"):
+            half_b, atom_b = trellismx_lcm_atom_bytes(
+                rate, hidden=5120, global_intermediate=2304, lcm_shards=m
+            )
+            assert half_b % 4096 == 0, f"M={m} rate={rate} half={half_b} not 4 KiB aligned"
+            assert atom_b % 4096 == 0, f"M={m} rate={rate} atom={atom_b} not 4 KiB aligned"
+            assert atom_b == 3 * half_b
+            if m == 4:
+                assert atom_b == expected_m4[rate]
+            elif m == 6:
+                assert atom_b == expected_m6[rate]
+            elif m == 12:
+                assert atom_b == expected_m12[rate]
+
+
+def test_reshard_tp2_layer_to_all_tp_sizes_is_bit_exact(tmp_path):
+    """Canonical TP=2 sidecars reshard losslessly to TP=1, TP=2, TP=3, TP=4, and TP=6."""
+    _, raw_scales = _write_synthetic_sidecar_dir(
+        tmp_path, tp_size=2, num_layers=1, experts=4, hidden=64, local_inter=192
+    )
+    r0_path = tmp_path / "trellismx_tp2" / "layer-000-rank-0.safetensors"
+    r1_path = tmp_path / "trellismx_tp2" / "layer-000-rank-1.safetensors"
+    from safetensors import safe_open
+
+    with safe_open(str(r0_path), framework="pt", device="cpu") as f0:
+        m0, t0 = dict(f0.metadata() or {}), {k: f0.get_tensor(k) for k in f0.keys()}
+    with safe_open(str(r1_path), framework="pt", device="cpu") as f1:
+        m1, t1 = dict(f1.metadata() or {}), {k: f1.get_tensor(k) for k in f1.keys()}
+
+    full, full_meta = reshard_tp2_layer(t0, m0, t1, m1, target_world_size=1, target_rank=0, layer=0)
+    assert full_meta["local_intermediate_size"] == "384"
+
+    for ws in (1, 2, 3, 4, 6):
+        local_w = 384 // ws
+        inter_parts = []
+        s13_parts = []
+        s2_parts = []
+        w13_parts = {r: [] for r in ("k2", "p25", "k3", "k4")}
+        w2_parts = {r: [] for r in ("k2", "p25", "k3", "k4")}
+        for rank in range(ws):
+            sh, sh_meta = reshard_tp2_layer(t0, m0, t1, m1, target_world_size=ws, target_rank=rank, layer=0)
+            assert sh_meta["tp_size"] == str(ws)
+            assert sh_meta["rank"] == str(rank)
+            assert sh_meta["local_intermediate_size"] == str(local_w)
+            assert torch.equal(sh["expert_rate_u8"], full["expert_rate_u8"])
+            assert torch.equal(sh["gate_up_suh_fp16"], full["gate_up_suh_fp16"])
+            inter_parts.append(sh["intermediate_scales_fp16"].reshape(4, 3, local_w))
+            s13_parts.append(sh["w13_scale_ue8m0"].reshape(4, 2, local_w, 2))
+            s2_parts.append(sh["w2_scale_ue8m0"])
+            for rate in ("k2", "p25", "k3", "k4"):
+                w13_parts[rate].append(sh[f"w13_trellis_{rate}"])
+                w2_parts[rate].append(sh[f"w2_trellis_{rate}"])
+        assert torch.equal(torch.cat(inter_parts, dim=2).reshape(4, 3 * 384), full["intermediate_scales_fp16"])
+        assert torch.equal(torch.cat(s13_parts, dim=2).reshape(4, 2 * 384, 2), full["w13_scale_ue8m0"])
+        assert torch.equal(torch.cat(s2_parts, dim=2), full["w2_scale_ue8m0"])
+        for rate in ("k2", "p25", "k3", "k4"):
+            assert torch.equal(torch.cat(w13_parts[rate], dim=3), full[f"w13_trellis_{rate}"])
+            assert torch.equal(torch.cat(w2_parts[rate], dim=1), full[f"w2_trellis_{rate}"])
+
+    with pytest.raises(ValueError, match="invalid target TP geometry"):
+        reshard_tp2_layer(t0, m0, t1, m1, target_world_size=3, target_rank=3, layer=0)
+
+
+def _reference_pack_streams(
+    tensors: dict[str, torch.Tensor],
+    rate_order: tuple[str, ...] = ("k2", "p25", "k3", "k4"),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference byte layout matching b12x pack_per_expert_streams_cpu for w13_stream and w2_stream."""
+    w13_parts: list[torch.Tensor] = []
+    w2_parts: list[torch.Tensor] = []
+    for rate in rate_order:
+        k13 = f"w13_trellis_{rate}"
+        if k13 not in tensors:
+            continue
+        w13 = tensors[k13].contiguous()
+        w2 = tensors[f"w2_trellis_{rate}"].contiguous()
+        w13_parts.append(w13[0].contiguous().view(torch.uint8).reshape(-1))
+        w13_parts.append(w13[1].contiguous().view(torch.uint8).reshape(-1))
+        w2_parts.append(w2.contiguous().view(torch.uint8).reshape(-1))
+    return torch.cat(w13_parts, dim=0), torch.cat(w2_parts, dim=0)
+
+
+def _verify_3d_periodic_disjointness_and_scatter(
+    specs,
+    shard_blobs: dict[int, torch.Tensor],
+    alloc_sizes: dict[str, int],
+) -> dict[str, torch.Tensor]:
+    """Check Helios two-stage 3D periodic disjointness invariants and simulate cuMemcpy2DAsync_v2 scatter."""
+    # Check per-allocation two-stage periodic clustering invariants (matching helios/src/core/schema.rs).
+    for alloc_name, total_bytes in alloc_sizes.items():
+        # Group fields by (record_count, destination_stride, inner_count, inner_destination_stride)
+        by_stage1: dict[tuple[int, int, int, int], list[tuple[int, int]]] = {}
+        for sp in specs:
+            for fld in sp.fields:
+                if fld.allocation != alloc_name:
+                    continue
+                if fld.inner_count <= 1:
+                    assert fld.inner_source_stride == 0 and fld.inner_destination_stride == 0
+                else:
+                    assert fld.nbytes <= fld.inner_destination_stride
+                key = (sp.record_count, fld.destination_stride, fld.inner_count, fld.inner_destination_stride)
+                by_stage1.setdefault(key, []).append((fld.destination_offset, fld.nbytes))
+
+        envelopes: list[tuple[int, int]] = []
+        for (outer_count, outer_stride, inner_count, inner_stride), items in by_stage1.items():
+            # Split into clusters separated by >= outer_stride (e.g., gate vs up in same rate group).
+            items.sort()
+            clusters: list[list[tuple[int, int]]] = []
+            for off, nb in items:
+                if not clusters or (off - clusters[-1][0][0]) >= outer_stride:
+                    clusters.append([(off, nb)])
+                else:
+                    clusters[-1].append((off, nb))
+            for cl in clusters:
+                base = cl[0][0]
+                phases = [(off - base, off - base + nb) for off, nb in cl]
+                for a, b in zip(phases, phases[1:]):
+                    assert a[1] <= b[0], f"overlapping inner phases in {alloc_name}: {a} vs {b}"
+                phase_end = phases[-1][1]
+                if inner_count > 1:
+                    assert phase_end <= inner_stride, f"inner phase exceeds stride: {phase_end} > {inner_stride}"
+                    span = (inner_count - 1) * inner_stride + phase_end
+                else:
+                    span = phase_end
+                assert span <= outer_stride, f"inner cluster exceeds outer stride: {span} > {outer_stride}"
+                env_end = base + (outer_count - 1) * outer_stride + span
+                assert 0 <= base < env_end <= total_bytes
+                envelopes.append((base, env_end))
+        envelopes.sort()
+        for a, b in zip(envelopes, envelopes[1:]):
+            assert a[1] <= b[0], f"overlapping outer envelopes in {alloc_name}: {a} vs {b}"
+
+    # Simulate exact byte-level 2D/3D DMA scatter and prove 100% single-write coverage.
+    out = {k: torch.zeros((sz,), dtype=torch.uint8) for k, sz in alloc_sizes.items()}
+    written = {k: torch.zeros((sz,), dtype=torch.int32) for k, sz in alloc_sizes.items()}
+    for sp in specs:
+        blob = shard_blobs[sp.shard_index]
+        for rec in range(sp.record_count):
+            rec_src_base = sp.source_offset + rec * sp.record_stride
+            for fld in sp.fields:
+                dst_buf = out[fld.allocation]
+                cov_buf = written[fld.allocation]
+                ic = max(1, fld.inner_count)
+                for ii in range(ic):
+                    s0 = rec_src_base + fld.source_offset + ii * fld.inner_source_stride
+                    d0 = fld.destination_offset + rec * fld.destination_stride + ii * fld.inner_destination_stride
+                    dst_buf[d0 : d0 + fld.nbytes] = blob[s0 : s0 + fld.nbytes]
+                    cov_buf[d0 : d0 + fld.nbytes] += 1
+    for alloc_name, cov_buf in written.items():
+        assert bool((cov_buf == 1).all().item()), f"{alloc_name} was not written exactly once per byte"
+    return out
+
+
+@pytest.mark.parametrize(
+    ("lcm_shards", "target_tps"),
+    [
+        (2, (1, 2)),
+        (6, (1, 2, 3, 6)),
+        (12, (1, 2, 3, 4, 6)),
+    ],
+)
+def test_trellismx_lcm_3d_strided_scatter_and_disjointness_roundtrip(tmp_path, lcm_shards, target_tps):
+    """Canonical M-shard TrellisMX atoms reassemble bit-exact w13/w2 streams via 2D/3D StridedField across TPs."""
+    # H=1024 (64 K-tiles), I_global=768 (48 N-tiles): exact 4 KiB alignment at M=2, 6, 12 across all 4 rates!
+    hidden = 1024
+    global_inter = 768
+    local2 = global_inter // 2
+    _write_synthetic_sidecar_dir(
+        tmp_path, tp_size=2, num_layers=1, experts=6, hidden=hidden, local_inter=local2
+    )
+    from safetensors import safe_open
+
+    r0_path = tmp_path / "trellismx_tp2" / "layer-000-rank-0.safetensors"
+    r1_path = tmp_path / "trellismx_tp2" / "layer-000-rank-1.safetensors"
+    with safe_open(str(r0_path), framework="pt", device="cpu") as f0:
+        m0, t0 = dict(f0.metadata() or {}), {k: f0.get_tensor(k) for k in f0.keys()}
+    with safe_open(str(r1_path), framework="pt", device="cpu") as f1:
+        m1, t1 = dict(f1.metadata() or {}), {k: f1.get_tensor(k) for k in f1.keys()}
+
+    # Pack canonical shards directly from TP=2 ranks AND from TP=1 merged layer -> must be byte-identical!
+    s0, layout0 = pack_trellismx_lcm_atoms(t0, m0, lcm_shards=lcm_shards, align_bytes=4096)
+    s1, layout1 = pack_trellismx_lcm_atoms(t1, m1, lcm_shards=lcm_shards, align_bytes=4096)
+    assert layout0 == layout1
+    tp2_shards = {**s0, **s1}
+    assert set(tp2_shards.keys()) == set(range(lcm_shards))
+
+    full_t, full_m = reshard_tp2_layer(t0, m0, t1, m1, target_world_size=1, target_rank=0, layer=0)
+    full_shards, full_layout = pack_trellismx_lcm_atoms(full_t, full_m, lcm_shards=lcm_shards, align_bytes=4096)
+    assert full_layout == layout0
+    for sid in range(lcm_shards):
+        assert torch.equal(tp2_shards[sid], full_shards[sid])
+
+    rate_counts = {r: info[2] for r, info in layout0.items()}
+    rate_offsets = {r: info[0] for r, info in layout0.items()}
+
+    # Reassemble every target TP & every rank via 2D/3D StridedInitializer specs and verify bit-exact equality!
+    for ws in target_tps:
+        for rank in range(ws):
+            ref_t, _ = reshard_tp2_layer(t0, m0, t1, m1, target_world_size=ws, target_rank=rank, layer=0)
+            ref_w13, ref_w2 = _reference_pack_streams(ref_t)
+            specs = build_trellismx_lcm_strided_initializers(
+                hidden=hidden,
+                global_intermediate=global_inter,
+                world_size=ws,
+                rank=rank,
+                lcm_shards=lcm_shards,
+                rate_counts=rate_counts,
+                rate_source_offsets=rate_offsets,
+            )
+            reconstructed = _verify_3d_periodic_disjointness_and_scatter(
+                specs,
+                tp2_shards,
+                {"w13_stream": ref_w13.numel(), "w2_stream": ref_w2.numel()},
+            )
+            assert torch.equal(reconstructed["w13_stream"], ref_w13)
+            assert torch.equal(reconstructed["w2_stream"], ref_w2)
