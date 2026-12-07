@@ -618,19 +618,22 @@ def test_sm103_worker_offloaded_predict_tinylfu_and_metric_throttle(sm103_pred_s
 
     E, HBM_SLOTS, TOP_K = 16, 5, 4
     kernel_cache = Path(tempfile.gettempdir()) / "flare-test-kcache"
-    geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
-    tier = MegaMoeDynamicHostTier(
-        geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=(0, 1, 2, 3),
-        storage=sm103_pred_storage, name="pred_throttle_tier",
-    )
-    hbm = allocate_mxfp4_weights(HBM_SLOTS, 128, 128, device=device)
-    mover = SM103ExpertMoverRuntime(
-        [(tier, hbm)], storage=sm103_pred_storage, kernel_cache=kernel_cache, worker_sm_count=worker_sms,
-        control_buffer_name="throttle_ctrl",
-    )
+    tier = None
+    mover = None
     worker_decl = None
     step_graph = None
     try:
+        gc.set_primary()
+        geom = MegaMoeGeometry(E, 128, TOP_K, 128, 128, shared_experts=1)
+        tier = MegaMoeDynamicHostTier(
+            geom, hbm_slots=HBM_SLOTS, initial_hbm_experts=(0, 1, 2, 3),
+            storage=sm103_pred_storage, name="pred_throttle_tier",
+        )
+        hbm = allocate_mxfp4_weights(HBM_SLOTS, 128, 128, device=device)
+        mover = SM103ExpertMoverRuntime(
+            [(tier, hbm)], storage=sm103_pred_storage, kernel_cache=kernel_cache, worker_sm_count=worker_sms,
+            control_buffer_name="throttle_ctrl",
+        )
         cfg = PredictorConfig(
             decay_shift=6, promote_threshold=256, min_age_steps=0,
             interval_steps=1, cooldown_steps=1, max_enqueues=0,
@@ -661,6 +664,7 @@ def test_sm103_worker_offloaded_predict_tinylfu_and_metric_throttle(sm103_pred_s
         torch.cuda.synchronize()
 
         host_state = torch.empty((bind.state.numel(),), dtype=torch.uint8)
+        host_worker_running = torch.empty((4,), dtype=torch.uint8)
 
         def read_clock() -> int:
             gc.set_compute()
@@ -673,6 +677,18 @@ def test_sm103_worker_offloaded_predict_tinylfu_and_metric_throttle(sm103_pred_s
             )
             gc.sync_compute()
             return struct.unpack_from("<I", host_state.numpy().tobytes(), 32)[0]
+
+        def read_worker_running() -> int:
+            gc.set_compute()
+            gc._call(
+                "cuMemcpyDtoHAsync_v2",
+                C.c_void_p(host_worker_running.data_ptr()),
+                C.c_uint64(bind.queue_header.data_ptr() + 80),
+                C.c_size_t(4),
+                gc.c_stream,
+            )
+            gc.sync_compute()
+            return struct.unpack_from("<I", host_worker_running.numpy().tobytes(), 0)[0]
 
         def launch_n_and_wait(n: int, expected_clock: int) -> None:
             remaining = n
@@ -695,6 +711,13 @@ def test_sm103_worker_offloaded_predict_tinylfu_and_metric_throttle(sm103_pred_s
         base_clock = read_clock()
         gc.launch_graph(int(worker_decl.graph.raw_cuda_graph_exec()), worker=True)
         try:
+            # Wait for persistent worker CTA 0 to finish barrier setup and set queue_header->worker_running == 1
+            # before submitting step_graph launches, avoiding inline-predict fallback on early launches.
+            deadline = time.monotonic() + 5.0
+            while read_worker_running() != 1:
+                assert time.monotonic() < deadline, "persistent worker did not set worker_running == 1"
+                time.sleep(0.001)
+
             # First 256 offloaded invocations mirror immediately.
             launch_n_and_wait(256, base_clock + 256)
             deadline = time.monotonic() + 2.0
@@ -732,13 +755,17 @@ def test_sm103_worker_offloaded_predict_tinylfu_and_metric_throttle(sm103_pred_s
         score0 = int(bind.scores[0].item())
         assert score0 > 16 * 256, f"expected uncapped worker score > 4096, got {score0}"
     finally:
+        gc.set_primary()
         if worker_decl is not None:
             worker_decl.graph.reset()
         if step_graph is not None:
             step_graph.reset()
-        mover.close()
-        for r in tier.regions:
-            r.close()
+        if mover is not None:
+            mover.close()
+        if tier is not None:
+            for r in tier.regions:
+                r.close()
+        gc.close()
 
 
 def test_sm103_predictor_interval_steps_pacing(sm103_pred_storage):
