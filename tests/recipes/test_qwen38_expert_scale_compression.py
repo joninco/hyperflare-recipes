@@ -97,7 +97,7 @@ def test_default_csf_checkpoints_avoid_expansion_bytes_when_csf_enabled(recipe):
     assert csf.to_dict()["expert_scale_compression"] == "csf"
     assert (
         native.weights_bytes - csf.weights_bytes
-        == checkpoint.device_bytes - checkpoint.scale_compressed_device_bytes["csf"]
+        == (checkpoint.expansion_bytes or QWEN4_35B_GEOMETRY.routed_expert_scale_bytes * 2 // 5)
     )
 
 

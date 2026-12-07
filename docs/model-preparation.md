@@ -638,9 +638,8 @@ three pinned checkpoints; MXFP8 routed experts in `qwen4-35b-a3b-mxfp8` and
 `qwen4-35b-a3b-hybrid` require SM120/121 (only all-NVFP4 `qwen4-35b-a3b`
 targets SM103). The TP1 SM121 serving KV headroom figures below were measured
 against pre-rebase pins (`flare-heliopause` `7e8da3b6`, `flashinfer`
-`3c5c7b14`); re-verification against current `uv.lock` pins (`b5ab8eb8` /
-`2041c6c4`) is pending, and TP2, TP4, SM120, and SM103 are not yet
-hardware-validated:
+`3c5c7b14`); re-verification against current `uv.lock` pins is pending, and
+TP2, TP4, SM120, and SM103 are not yet hardware-validated:
 
 - `qwen4-35b-a3b` selects `local-inference-lab/Qwen4-35B-A3B-NVFP4`: calibrated
   NVFP4 routed experts, MXFP8 GDN/QSA projections, calibrated FP8 KV cache
@@ -654,7 +653,7 @@ hardware-validated:
   a 128 GiB DGX Spark is 71.4 GiB with disk-backed PLE and 53.3 GiB with
   RAM-backed PLE).
 - `qwen4-35b-a3b-hybrid` selects `eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid`:
-  the 12 most KLD-sensitive routed MoE layers (`1,4,5,6,8,10–16`) in MXFP8,
+  12 routed MoE layers (`1,4,5,6,8,10–16`) in MXFP8,
   28 routed MoE layers in calibrated NVFP4, layers 4–39 dense projections in
   MXFP8, BF16 layers 0–3 dense projections and QSA indexers, calibrated FP8 KV
   scales, and an `NVFP4_E4M3_GLOBAL` PLE table (26.06 GiB resident target GPU

@@ -209,7 +209,7 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
             expert_quant = (
                 "CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF"
             )
-        elif fmt == "mxfp8":
+        elif fmt == "mxfp8" and not mtp:
             expert_quant = "MXFP8"
         elif fmt == "mxfp4":
             expert_quant = "MXFP4"

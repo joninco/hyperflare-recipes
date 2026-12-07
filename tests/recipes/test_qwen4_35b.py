@@ -284,6 +284,60 @@ def test_load_experts_rejects_expert_scale_compression_on_mxfp8_layer() -> None:
         loader.load_experts(0, expert_ids=(0,))
 
 
+def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_hybrid(monkeypatch) -> None:
+    from hyperflare_recipes.recipes.qwen38 import decoder as qwen_decoder
+
+    class _StopAfterCheck(RuntimeError):
+        pass
+
+    def _run_load(quantization: dict[str, dict[str, object]]) -> None:
+        class _FakeLoader:
+            def __init__(self, *_a, **_kw):
+                self.quantization = quantization
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def load_tensors(self, *_a, **_kw):
+                raise _StopAfterCheck("reached tensor loading")
+
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+        monkeypatch.setattr(qwen_decoder, "device_memory_info", lambda _d: (128 << 30, 128 << 30))
+        monkeypatch.setattr(qwen_decoder, "allocated_tensor_bytes", lambda _d: 0)
+        monkeypatch.setattr(qwen_decoder, "create_model_tree", lambda _m: SimpleNamespace())
+        monkeypatch.setattr(qwen_decoder, "QwenWeightLoader", _FakeLoader)
+        manifest = SimpleNamespace(tensors={}, geometry=QWEN4_35B_GEOMETRY)
+        qwen_decoder.ModelWeights.load(manifest, torch.device("cuda", 0), force_moe_decode_a16=True)
+
+    all_mxfp8 = {
+        f"model.language_model.layers.{i}.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32}
+        for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+    }
+    with pytest.raises(ValueError, match="at least one NVFP4 routed-expert layer"):
+        _run_load(all_mxfp8)
+
+    hybrid = dict(all_mxfp8)
+    hybrid["model.language_model.layers.0.mlp.experts"] = {"quant_algo": "NVFP4", "group_size": 16}
+    with pytest.raises(_StopAfterCheck):
+        _run_load(hybrid)
+
+    # Unsupported MXFP8 MTP experts must also fail early at schema inspection time.
+    from hyperflare_recipes.recipes.qwen38.checkpoint_schema import _mlp
+
+    with pytest.raises(ValueError, match="unsupported expert format 'mxfp8'"):
+        list(
+            _mlp(
+                "mtp.layers.0.mlp",
+                geometry=QWEN4_35B_GEOMETRY,
+                mtp=True,
+                quantization={"mtp.layers.0.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32}},
+            )
+        )
+
+
 def test_load_bf16_experts_as_nvfp4_rejects_half_fused_sources() -> None:
     loader = object.__new__(DirectWeightLoader)
     loader._require_open = lambda: None

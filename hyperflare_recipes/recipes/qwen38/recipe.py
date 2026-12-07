@@ -272,6 +272,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def _csf_estimated_device_bytes(device_bytes: int, geometry) -> int:
+    saving = (
+        geometry.routed_expert_scale_bytes
+        * _CSF_ESTIMATED_SCALE_SAVING_NUM
+        // _CSF_ESTIMATED_SCALE_SAVING_DEN
+    )
+    return max(1, device_bytes - saving)
+
+
 def inspect_replacement(metadata, replacement):
     """Serve the context and true device weight footprint of a replacement Qwen checkpoint."""
     from .checkpoint import CheckpointError, serving_context
@@ -321,13 +330,8 @@ def inspect_replacement(metadata, replacement):
                 "csf": max(1, values["device_bytes"] - values["expansion_bytes"]),
             })
         elif all_plain_nvfp4:
-            csf_saving = (
-                geometry.routed_expert_scale_bytes
-                * _CSF_ESTIMATED_SCALE_SAVING_NUM
-                // _CSF_ESTIMATED_SCALE_SAVING_DEN
-            )
             values["scale_compressed_device_bytes"] = MappingProxyType({
-                "csf": max(1, values["device_bytes"] - csf_saving),
+                "csf": _csf_estimated_device_bytes(values["device_bytes"], geometry),
             })
         else:
             values["scale_compressed_device_bytes"] = MappingProxyType({})
@@ -439,10 +443,7 @@ QWEN4_35B_RECIPE = Recipe(
             draft_bytes=1_717_249_536,
             expansion_bytes=0,
             scale_compressed_device_bytes={
-                "csf": 25_141_450_314
-                - QWEN4_35B_GEOMETRY.routed_expert_scale_bytes
-                * _CSF_ESTIMATED_SCALE_SAVING_NUM
-                // _CSF_ESTIMATED_SCALE_SAVING_DEN,
+                "csf": _csf_estimated_device_bytes(25_141_450_314, QWEN4_35B_GEOMETRY),
             },
             bf16_mtp_experts=True,
         ),

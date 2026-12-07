@@ -141,6 +141,18 @@ class ModelWeights:
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
                               expert_scale_compression=expert_scale_compression) as loader:
+            if force_moe_decode_a16:
+                from ignition.preparation.quantization import expert_format
+
+                if not any(
+                    expert_format(loader.quantization, f"{TEXT_PREFIX}.layers.{index}.mlp.experts")[0]
+                    in ("nvfp4", "nvfp4_csf")
+                    for index in range(g.num_hidden_layers)
+                ):
+                    raise ValueError(
+                        "force_moe_decode_a16 requires at least one NVFP4 routed-expert layer; "
+                        "checkpoint has none"
+                    )
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
