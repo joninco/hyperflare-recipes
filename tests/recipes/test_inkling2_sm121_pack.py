@@ -661,6 +661,7 @@ def test_residual_mix_tracing_bypasses_triton_compile(monkeypatch):
 @pytest.mark.parametrize("tokens,expected_mode", [(16, "a16"), (64, "a16"), (128, "a4")])
 def test_routed_experts_resolves_single_capacity_a16_cutoff(monkeypatch, tokens, expected_mode):
     captured = {}
+    route_check = {}
 
     class FakeFusedMoe:
         PreparedExperts = type("PreparedExperts", (), {})
@@ -672,6 +673,11 @@ def test_routed_experts_resolves_single_capacity_a16_cutoff(monkeypatch, tokens,
         @staticmethod
         def bind(*args, **kwargs):
             return SimpleNamespace()
+
+        @staticmethod
+        def supports_route_output(*args, **kwargs):
+            route_check.update(kwargs)
+            return False
 
         @staticmethod
         def plan_execution(**kwargs):
@@ -712,6 +718,7 @@ def test_routed_experts_resolves_single_capacity_a16_cutoff(monkeypatch, tokens,
     ids = torch.zeros(tokens, 2, dtype=torch.int32)
     weights = torch.zeros(tokens, 2, dtype=torch.float32)
     output = torch.zeros(tokens, 16, dtype=torch.bfloat16)
+    route_output = torch.zeros(tokens, 2, 16, dtype=torch.bfloat16)
 
     PreparedRoutedExperts(
         source,
@@ -721,6 +728,44 @@ def test_routed_experts_resolves_single_capacity_a16_cutoff(monkeypatch, tokens,
         output,
         session=session,
         name="test-experts",
+        route_output=route_output,
+    )
+    assert route_check["activation_mode"] == expected_mode
+    assert captured["activation_mode"] == expected_mode
+
+
+@pytest.mark.parametrize(
+    "mode,tokens,expected_mode",
+    [("prefill", 4096, "a4"), ("decode", 32, "a16"), ("verify", 64, "a16"), ("verify", 128, "a16")],
+)
+def test_inkling2_layer_build_experts_preserves_a16_verify_precision(monkeypatch, mode, tokens, expected_mode):
+    from hyperflare_recipes.recipes.inkling2 import decoder as inkling_decoder
+
+    captured = {}
+
+    class FakeExperts:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(inkling_decoder, "PreparedRoutedExperts", FakeExperts)
+    layer = object.__new__(inkling_decoder.PreparedLayer)
+    source = torch.zeros(tokens, 16, dtype=torch.bfloat16)
+    routes = SimpleNamespace(ids=torch.zeros(tokens, 2, dtype=torch.int32), weights=torch.ones(tokens, 2))
+    weights = SimpleNamespace(experts=SimpleNamespace())
+
+    layer._build_experts(
+        source,
+        weights,
+        routes,
+        tokens=tokens,
+        mode=mode,
+        session=SimpleNamespace(),
+        workspace=None,
+        name="layer0",
+        example=lambda role, shape: torch.zeros(shape, dtype=torch.bfloat16),
     )
     assert captured["activation_mode"] == expected_mode
 

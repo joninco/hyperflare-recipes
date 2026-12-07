@@ -285,6 +285,9 @@ class PreparedRoutedExperts:
         self.output = output
         self.output_source = output
         self.grouped_output = False
+        a16_max_tokens = getattr(experts.plan.activation, "a16_max_tokens", 0)
+        if activation_mode is None and a16_max_tokens:
+            activation_mode = "a16" if source.shape[0] <= a16_max_tokens else experts.plan.activation.mode.value
         apply_weight_on_input = bool(routing is not None and routing.apply_router_weight_on_input)
         if route_output is not None and fused_moe.supports_route_output(
             experts,
@@ -317,9 +320,6 @@ class PreparedRoutedExperts:
         self.scale_plan = fused_moe.plan_scale_expansion(
             experts, routes=ids.numel(), ids_dtype=ids.dtype, invocation=invocation,
         ) if experts.has_csf_blocks else None
-        if activation_mode is None and experts.plan.activation.a16_max_tokens:
-            cutoff = experts.plan.activation.a16_max_tokens
-            activation_mode = "a16" if source.shape[0] <= cutoff else experts.plan.activation.mode.value
         self.plan = fused_moe.plan_execution(
             experts=experts,
             capacity=fused_moe.ExecutionCapacity(

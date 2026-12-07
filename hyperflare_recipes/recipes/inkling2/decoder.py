@@ -106,10 +106,10 @@ class PreparedLayer(torch.nn.Module):
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
-        del tokens, mode
+        del tokens
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts",
-            workspace=workspace).functional(session=session)
+            workspace=workspace, activation_mode="a4" if mode == "prefill" else "a16").functional(session=session)
 
     def _reduce_hidden(self, partial):
         if self.reduction is None:
@@ -123,7 +123,7 @@ class PreparedLayer(torch.nn.Module):
                    else self.input_mix((*state.blocks, state.partial)))
         if self.rows is not None:
             streams = tuple(self.rows.gather(stream) for stream in streams)
-            _, attention_partial, attention_values = self.attention.attend(streams, m)
+            _, attention_partial, _ = self.attention.attend(streams, m)
             attention_ext, attention_tail = self.rows.reduce(
                 attention_partial if attention_partial.dtype == self.reduction_dtype else attention_partial.to(self.reduction_dtype),
                 shard,
@@ -146,12 +146,11 @@ class PreparedLayer(torch.nn.Module):
             mlp = mlp_conv[self.rows.shards.halo:]
             self.attention_convolution.commit(attention_previous, attention_tail, shard.tail)
             self.mlp_convolution.commit(mlp_previous, mlp_tail, shard.tail)
-            records = (attention_values, attention_previous, attention_tail, mlp_previous, mlp_tail)
             if self.layer % t.residual_block == 0:
                 state = ResidualState((*state.blocks, state.partial), (attention.float() + mlp.float()).to(torch.bfloat16))
             else:
                 state = ResidualState(state.blocks, (state.partial.float() + attention.float() + mlp.float()).to(torch.bfloat16))
-            return state, records
+            return state, None
 
         _, attention_partial, attention_values = self.attention.attend(streams, m)
         attention_raw = self._reduce_hidden(attention_partial)
