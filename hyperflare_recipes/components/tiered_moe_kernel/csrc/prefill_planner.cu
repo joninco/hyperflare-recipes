@@ -58,7 +58,7 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
         int32_t prev_cs = vram_slot_comp[dst_slot];
         if (prev_cs >= 0) {
             if (tail > start_tail) {
-                commit_ring_tail(hdr, tail);
+                commit_ring_tail(hdr, ring_cap, tail);
                 start_tail = tail;
             }
             wait_cookie(hdr, comp, static_cast<uint32_t>(prev_cs), vram_slot_cookie[dst_slot], is_dev);
@@ -111,7 +111,7 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
     }
 
     if (tail > start_tail) {
-        commit_ring_tail(hdr, tail);
+        commit_ring_tail(hdr, ring_cap, tail);
     }
 }
 
@@ -541,7 +541,7 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
     }
 
     if (tail > start_tail) {
-        commit_ring_tail(hdr, tail);
+        commit_ring_tail(hdr, ring_cap, tail);
     }
 }
 

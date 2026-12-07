@@ -3117,7 +3117,7 @@ __global__ void issue_prefetch_kernel(
             __syncthreads();
         }
         if (tid == 0 && s_tail > s_start_tail) {
-            commit_ring_tail(hdr, s_tail);
+            commit_ring_tail(hdr, ring_cap, s_tail);
         }
         return;
     }
@@ -3199,7 +3199,7 @@ __global__ void issue_prefetch_kernel(
             __syncthreads();
         }
         if (tid == 0 && s_tail > s_start_tail) {
-            commit_ring_tail(hdr, s_tail);
+            commit_ring_tail(hdr, ring_cap, s_tail);
         }
         return;
     }
@@ -3350,7 +3350,7 @@ __global__ void issue_prefetch_kernel(
     }
 
     if (tid == 0 && s_tail > s_start_tail) {
-        commit_ring_tail(hdr, s_tail);
+        commit_ring_tail(hdr, ring_cap, s_tail);
     }
 }
 

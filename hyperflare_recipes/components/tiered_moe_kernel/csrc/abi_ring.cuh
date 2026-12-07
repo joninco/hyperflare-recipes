@@ -145,7 +145,7 @@ __device__ __forceinline__ TransferCommand* ring_ptr(ControlHeader* hdr) {
     return reinterpret_cast<TransferCommand*>(reinterpret_cast<uint8_t*>(hdr) + 256);
 }
 
-__device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t new_tail);
+__device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t ring_cap, uint64_t new_tail);
 
 // Ensure `need` ring slots are available without flushing uncommitted commands unnecessarily.
 __device__ __forceinline__ bool ring_ensure_space(
@@ -158,14 +158,16 @@ __device__ __forceinline__ bool ring_ensure_space(
 ) {
     const uint64_t limit = blocking ? ring_cap : (ring_cap * 3 / 4);
     if (need > limit) return false;
+    if ((tail - cached_head) + need <= limit) return true;
+    cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+    if ((tail - cached_head) + need <= limit) return true;
+    if (!blocking) return false;
+    // Publish uncommitted staged commands once before spinning so the host consumer can drain them.
+    commit_ring_tail(hdr, ring_cap, tail);
     uint32_t spins = 0;
     while ((tail - cached_head) + need > limit) {
-        if (blocking) {
-            commit_ring_tail(hdr, tail);
-        }
         cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
         if ((tail - cached_head) + need <= limit) break;
-        if (!blocking) return false;
         if ((++spins & 0xffffu) == 0u) {
             if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return false;
         }
@@ -179,7 +181,7 @@ __device__ __forceinline__ bool ring_ensure_space(
 // Stage one command into the ring without flushing the PCIe doorbell yet.
 // Uses system-scope stores (`st.relaxed.sys.global.u64`) for all 8 words of the 64-byte ring
 // entry so the compiler cannot emit weak L2-cached stores to mapped-host PCIe memory.
-// Caller commits a whole batch with ONE `commit_ring_tail(hdr, tail)`.
+// Caller commits a whole batch with ONE `commit_ring_tail(hdr, ring_cap, tail)`.
 __device__ __forceinline__ bool stage_cmd(
     ControlHeader* hdr,
     uint64_t ring_cap,
@@ -207,26 +209,24 @@ __device__ __forceinline__ bool stage_cmd(
     return true;
 }
 
-__device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t new_tail) {
+__device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t ring_cap, uint64_t new_tail) {
     __threadfence_system();
-    uint64_t publish_tail = new_tail;
-    const uint32_t ring_cap = hdr->ring_capacity;
     if (new_tail > 0 && ring_cap > 0) {
-        const uint64_t mask = static_cast<uint64_t>(ring_cap) - 1ULL;
+        const uint64_t mask = ring_cap - 1ULL;
         const TransferCommand* last = ring_ptr(hdr) + ((new_tail - 1ULL) & mask);
         // Mandatory PCIe Non-Posted Read-Back Flush (PCIe Base Spec §2.4.1):
         // Under NVreg_EnablePCIERelaxedOrderingMode=1 across PCIe switches and host Root Complex,
         // Posted Writes to ring[..new_tail-1] can otherwise be overtaken by cmd_tail. Because a
         // Non-Posted Read (MRd) cannot pass any prior Posted Write (MWr) in the PCIe fabric,
-        // consuming the read-back value via a true data dependency forces the GPU scoreboard to
-        // wait for the PCIe Read Completion (CplD) — guaranteeing all staged TransferCommands have
-        // landed in coherent host RAM — before st.release.sys publishes cmd_tail.
+        // consuming the read-back value via a scoreboard-dependent trap check forces the GPU
+        // to wait for the PCIe Read Completion (CplD) — guaranteeing all staged TransferCommands
+        // have landed in coherent host RAM — before st.release.sys publishes cmd_tail.
         const uint64_t flush_val = ld_acquire_sys_u64(&last->signal_value);
         if (flush_val == UINT64_MAX) {
-            publish_tail = new_tail - 1ULL;
+            __trap();
         }
     }
-    st_release_sys_u64(&hdr->cmd_tail, publish_tail);
+    st_release_sys_u64(&hdr->cmd_tail, new_tail);
 }
 
 // Single-thread command ring enqueue (used by startup init).
@@ -239,7 +239,7 @@ __device__ __forceinline__ bool push_cmd(
     uint64_t tail = hdr->cmd_tail;
     uint64_t cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
     if (!stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking)) return false;
-    commit_ring_tail(hdr, tail);
+    commit_ring_tail(hdr, ring_cap, tail);
     return true;
 }
 
@@ -381,56 +381,38 @@ __device__ __forceinline__ bool layer_no_nvme_needed(int64_t vcap, int64_t rcap,
     return (vcap > 0) && ((vcap - excl_clean_ring(vcap)) + rcap >= E);
 }
 
-// Partition completion_slots into [0, half) for PRIO_DEMAND and [half, comp_slots) for
-// background (PRIO_PREFETCH / PRIO_WARM) using packed 32-bit cursors in dir_meta[11]
-// whenever comp_slots >= 256 (production Helios uses >= 4096). Isolating demand vs background
-// cursors prevents demand preemption from wrapping a shared cursor onto an older background
-// completion slot before its io_uring/DMA transfer completes, while tiny test rings (< 256)
-// keep the single monotonic linear cursor for direct wrap-around testing.
+// Partition completion_slots (>= 2, enforced by tiered_moe_init_kernel) into [0, half) for
+// PRIO_DEMAND and [half, comp_slots) for background (PRIO_PREFETCH / PRIO_WARM) using packed
+// 32-bit cursors in dir_meta[11]. Isolating demand vs background cursors prevents demand
+// preemption from wrapping a shared cursor onto an older background completion slot before
+// its io_uring/DMA transfer completes.
 __device__ __forceinline__ void next_cookie_slot(
     uint32_t comp_slots,
     int64_t* dir_meta,
     uint32_t& out_cslot,
     uint64_t& out_cookie,
-    uint32_t priority = PRIO_DEMAND
+    uint32_t priority
 ) {
     const uint64_t c = static_cast<uint64_t>(++dir_meta[9]);
-    if (comp_slots < 256u) {
-        const int64_t cur = dir_meta[11];
-        dir_meta[11] = cur + 1;
-        out_cslot = static_cast<uint32_t>(static_cast<uint64_t>(cur) % static_cast<uint64_t>(comp_slots));
+    const uint32_t half = comp_slots >> 1;
+    const uint32_t bg_len = comp_slots - half;
+    const uint64_t packed = static_cast<uint64_t>(dir_meta[11]);
+    if (priority == PRIO_DEMAND) {
+        uint32_t cur = static_cast<uint32_t>(packed & 0xffffffffULL);
+        if (cur >= half) cur = 0;
+        out_cslot = cur;
+        const uint32_t next_cur = (cur + 1u >= half) ? 0u : (cur + 1u);
+        dir_meta[11] = static_cast<int64_t>(
+            (packed & 0xffffffff00000000ULL) | static_cast<uint64_t>(next_cur));
     } else {
-        const uint32_t half = comp_slots >> 1;
-        const uint32_t bg_len = comp_slots - half;
-        const uint64_t packed = static_cast<uint64_t>(dir_meta[11]);
-        if (priority == PRIO_DEMAND) {
-            uint32_t cur = static_cast<uint32_t>(packed & 0xffffffffULL);
-            if (cur >= half) cur = 0;
-            out_cslot = cur;
-            const uint32_t next_cur = (cur + 1u >= half) ? 0u : (cur + 1u);
-            dir_meta[11] = static_cast<int64_t>(
-                (packed & 0xffffffff00000000ULL) | static_cast<uint64_t>(next_cur));
-        } else {
-            uint32_t cur = static_cast<uint32_t>(packed >> 32);
-            if (cur >= bg_len) cur = 0;
-            out_cslot = half + cur;
-            const uint32_t next_cur = (cur + 1u >= bg_len) ? 0u : (cur + 1u);
-            dir_meta[11] = static_cast<int64_t>(
-                (packed & 0x00000000ffffffffULL) | (static_cast<uint64_t>(next_cur) << 32));
-        }
+        uint32_t cur = static_cast<uint32_t>(packed >> 32);
+        if (cur >= bg_len) cur = 0;
+        out_cslot = half + cur;
+        const uint32_t next_cur = (cur + 1u >= bg_len) ? 0u : (cur + 1u);
+        dir_meta[11] = static_cast<int64_t>(
+            (packed & 0x00000000ffffffffULL) | (static_cast<uint64_t>(next_cur) << 32));
     }
     out_cookie = c;
 }
-
-__device__ __forceinline__ void next_cookie_slot(
-    const ControlHeader* hdr,
-    int64_t* dir_meta,
-    uint32_t& out_cslot,
-    uint64_t& out_cookie,
-    uint32_t priority = PRIO_DEMAND
-) {
-    next_cookie_slot(hdr->completion_slots, dir_meta, out_cslot, out_cookie, priority);
-}
-
 
 }  // namespace tiered_moe

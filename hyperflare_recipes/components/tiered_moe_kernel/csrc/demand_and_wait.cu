@@ -705,7 +705,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     }
 
     if (tid == 0 && s_tail > s_start_tail) {
-        commit_ring_tail(hdr, s_tail);
+        commit_ring_tail(hdr, ring_cap, s_tail);
     }
     }  // if (M > 0)
 
