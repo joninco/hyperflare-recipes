@@ -2679,6 +2679,12 @@ class PreparedDecoder:
                     or any(source.layer > decoder_start for source in weights.config.sources)):
                 raise ValueError("encoder-only prefill requires Engram and compressed KV sources before its boundary")
         self.packing = None
+        if (not self.encoder_only and mode == "prefill" and metadata.starts.numel() > 1
+                and metadata.max_query_tokens > 128
+                and decoder_start is not None and scoring is None):
+            raise ValueError(
+                "packed multi-request prefill requires max_query_tokens <= 128 until per-request suffix replay is implemented"
+            )
         if (not self.encoder_only and mode == "prefill" and metadata.starts.numel() == 1
                 and metadata.positions.numel() > 128
                 and decoder_start is not None and scoring is None):

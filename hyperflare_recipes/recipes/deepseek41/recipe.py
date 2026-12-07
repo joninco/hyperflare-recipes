@@ -118,15 +118,15 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     packed_prefill: bool = param(
-        True,
+        False,
         flag="--packed-prefill",
         boolean_optional=True,
         group="advanced options",
         scope=ParameterScope.COMBINE,
-        default_label="enabled",
+        default_label="off",
         help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
              " short and prefix-warmed prompt bursts",
-        status_label=lambda v: None if v else "packed prefill disabled",
+        status_label=lambda v: "packed prefill" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe collectives (DcpAllToAll / DmaAllReduce) lack a TP3 gather and

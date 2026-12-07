@@ -80,6 +80,12 @@ _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 
 
+def _has_terminal_prefill_op() -> bool:
+    from ignition.preparation import runtime_core_pb2 as _pb2
+
+    return hasattr(_pb2, "TERMINAL_PREFILL")
+
+
 def _default_parameters() -> DeepSeek41Parameters:
     return DeepSeek41Parameters(
         max_concurrency=32,
@@ -216,11 +222,10 @@ class PreparationConfig(BasePreparationConfig):
         if not self.packed_prefill or self.max_active < 2:
             return ()
         max_batch = min(self.max_active, self.request_capacity)
+        # Per-request width is capped at 128 until per-request decoder suffix replay is implemented.
         candidates = (
             (4, 128, 512),
-            (4, 256, 1024),
             (8, 128, 1024),
-            (8, 256, 2048),
             (16, 128, 1024),
             (16, 128, 2048),
         )
@@ -311,6 +316,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --prompt-logprobs")
             if self.row_shard_prefill:
                 raise ValueError("reference SM103 preparation does not support --row-shard-prefill")
+            if self.packed_prefill:
+                raise ValueError("reference SM103 preparation does not support --packed-prefill")
             if self.vocabulary_parallel_sampling:
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
@@ -347,6 +354,10 @@ class PreparationConfig(BasePreparationConfig):
         if (self.sm103 is not None and self.sm103.prefill_staging is not None
                 and self.sm103.prefill_staging.min_rows > self.prefill_chunk_size):
             raise ValueError("prefill staging row threshold exceeds the prepared prefill capacity")
+        if self.packed_prefill and not _has_terminal_prefill_op():
+            raise ValueError(
+                "--packed-prefill requires an Ignition runtime_core_pb2 with TERMINAL_PREFILL support"
+            )
         request_capacity(self.max_active)
         if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
             raise ValueError("fixed verification width must belong to the prepared widths")
@@ -1559,10 +1570,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     del manifest
-    from ignition.preparation import runtime_core_pb2 as _pb2
-
     modes = serving_modes(config.dspark, config.mtp_only)
-    has_terminal_prefill = hasattr(_pb2, "TERMINAL_PREFILL") and weights.config.decoder_start is not None
+    has_terminal_op = _has_terminal_prefill_op()
+    if config.packed_prefill_shapes and not has_terminal_op:
+        raise ValueError(
+            "--packed-prefill requires an Ignition runtime_core_pb2 with TERMINAL_PREFILL support"
+        )
+    has_terminal_prefill = has_terminal_op and weights.config.decoder_start is not None
     terminal_capacities = frozenset(
         terminal_prefill_capacities(config.prefill_capacities, has_terminal_op=has_terminal_prefill)
     )

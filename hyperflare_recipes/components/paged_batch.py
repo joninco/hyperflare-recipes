@@ -343,8 +343,11 @@ class PreparedBatch:
         self._has_steering = getattr(metadata, "steering_scale", None) is not None
         if mode not in ("prefill", "decode"):
             raise ValueError("Paged batch requires prefill or decode mode")
-        if mode == "prefill" and self.rows != 1 and validate_prefill is not None:
-            raise ValueError("Packed multi-request prefill does not support vision prefill validation")
+        if mode == "prefill" and self.rows != 1:
+            if validate_prefill is not None:
+                raise ValueError("Packed multi-request prefill does not support vision prefill validation")
+            if self.sample_count != self.rows:
+                raise ValueError("Packed multi-request prefill requires one sample index per request row")
         self.pool = pool
         self.page_tokens = page_tokens
         self.verification_width = verification_width
@@ -384,7 +387,8 @@ class PreparedBatch:
         block_ids = torch.arange(b.page_tables.shape[1], device=device)
         slots = b.row_slot_ids[: self.rows].long()
         safe = slots.clamp(0, r.capacity - 1)
-        resident = (row_ids < b.live_rows) & (slots >= 0) & (slots < r.capacity)
+        submitted = row_ids < b.live_rows
+        resident = submitted & (slots >= 0) & (slots < r.capacity)
         resident &= b.row_generations[: self.rows] == r.generation[safe]
         duplicate = ((slots[:, None] == slots[None, :]) & resident[:, None] & resident[None, :]).sum(1) > 1
         lengths = (
@@ -392,19 +396,30 @@ class PreparedBatch:
             if self.mode == "prefill" or self.verification_width > 1
             else torch.ones_like(safe)
         )
+        lengths_i64 = lengths.long()
+        nonneg_lengths = lengths_i64.clamp_min(0)
         position = r.consumed_tokens[safe]
-        end = position + lengths
+        end = position + lengths_i64
         capacity = (
             self.max_query_tokens
             if self.mode == "prefill" and self.rows > 1
             else (self.tokens if self.mode == "prefill" else self.verification_width)
         )
-        valid = ~duplicate & (b.live_rows <= self.rows) & (lengths > 0) & (lengths <= capacity)
-        offered = torch.where(resident & (r.status[safe] == RUNNING), lengths, 0)
+        live_rows_valid = (b.live_rows >= 0) & (b.live_rows <= self.rows)
+        valid = ~duplicate & live_rows_valid & (lengths_i64 > 0) & (lengths_i64 <= capacity)
         if self.mode == "decode":
+            offered = torch.where(resident & (r.status[safe] == RUNNING), nonneg_lengths, 0)
             valid &= offered.sum() <= self.target_token_capacity
         elif self.rows > 1:
-            valid &= offered.sum() <= self.tokens
+            source_lengths = torch.where(submitted, nonneg_lengths, 0)
+            source_ends = source_lengths.cumsum(0)
+            source_starts = source_ends - source_lengths
+            framing_ok = (
+                live_rows_valid
+                & ~(submitted & (lengths_i64 < 0)).any()
+                & (source_ends[-1] <= self.tokens)
+            )
+            valid &= framing_ok
         valid &= (position >= 0) & (end <= b.page_tables.shape[1] * self.page_tokens)
         pages = b.page_tables[safe]
         valid &= (
@@ -415,10 +430,19 @@ class PreparedBatch:
         valid &= (state > 0) & (state < self.pool.memory_capacity[0])
         pending, tokens = r.pending_token[safe], b.token_ids[: self.tokens]
         if self.mode == "prefill":
-            offsets = torch.arange(self.tokens, device=device)
-            total_prefill = offered.sum() if self.rows > 1 else lengths[0]
-            invalid = ((tokens < 0) | (tokens >= self.input_vocabulary)) & (offsets < total_prefill)
-            valid &= (pending < 0) & ~invalid.any()
+            token_invalid = (tokens < 0) | (tokens >= self.input_vocabulary)
+            if self.rows > 1:
+                bad_prefix = torch.cat(
+                    (torch.zeros(1, dtype=torch.int32, device=device), token_invalid.to(torch.int32).cumsum(0))
+                )
+                s_clamped = source_starts.clamp(0, self.tokens)
+                e_clamped = source_ends.clamp(0, self.tokens)
+                lane_invalid = bad_prefix[e_clamped] > bad_prefix[s_clamped]
+                valid &= (pending < 0) & ~lane_invalid
+            else:
+                offsets = torch.arange(self.tokens, device=device)
+                invalid = token_invalid & (offsets < nonneg_lengths[0])
+                valid &= (pending < 0) & ~invalid.any()
             if self.validate_prefill is not None:
                 valid &= self.validate_prefill(tokens, lengths)
         else:
@@ -432,8 +456,9 @@ class PreparedBatch:
         validation[0, r.capacity:2 * r.capacity].copy_(present_slots)
         return validation, present_slots
 
-    def begin(self, totals, *, present):
+    def _begin(self, totals, *, present):
         b, r, t = self.inputs, self.requests, self.token_state
+        device = r.generation.device
         participants = totals[0, r.capacity : 2 * r.capacity]
         bad = present & (
             (totals[0, : r.capacity] > 0) | ((participants > 0) & (participants < self.shard.world_size))
@@ -443,17 +468,32 @@ class PreparedBatch:
         pending_tokens, positions, _, active = t.gather()
         active = active.bool()
         slots = b.row_slot_ids[: self.rows].long().clamp(0, r.capacity - 1)
-        lengths = (b.query_lengths[: self.rows] if self.mode == "prefill"
-                   else torch.ones((self.rows,), dtype=torch.int32, device=r.generation.device))
-        lengths = torch.where(active, lengths, 0)
+        raw_lengths = (
+            b.query_lengths[: self.rows]
+            if self.mode == "prefill"
+            else torch.ones((self.rows,), dtype=torch.int32, device=device)
+        )
+        lengths = torch.where(active, raw_lengths, 0)
         ends = lengths.cumsum(0, dtype=torch.int32)
         starts = ends - lengths
-        offsets = torch.arange(self.tokens, device=r.generation.device)
+        offsets = torch.arange(self.tokens, device=device)
         request = (offsets[:, None] >= ends[None, :]).sum(1).clamp(max=self.rows - 1)
         live = offsets < ends[-1]
         pages = torch.where(active[:, None], b.page_tables[slots], -1)
-        tokens = b.token_ids[:self.tokens] if self.mode == "prefill" else pending_tokens[request]
-        token_positions = torch.where(live, positions[request] + offsets - starts[request], -1)
+        within = offsets - starts[request]
+        source_offsets = None
+        if self.mode == "prefill":
+            if self.rows > 1:
+                row_ids = torch.arange(self.rows, device=device)
+                source_lengths = torch.where(row_ids < b.live_rows, raw_lengths.long().clamp_min(0), 0)
+                source_starts = source_lengths.cumsum(0) - source_lengths
+                source_offsets = (source_starts[request] + within).clamp(0, self.tokens - 1)
+                tokens = b.token_ids[source_offsets]
+            else:
+                tokens = b.token_ids[: self.tokens]
+        else:
+            tokens = pending_tokens[request]
+        token_positions = torch.where(live, positions[request] + within, -1)
         steering_scales = getattr(b, "steering_scales", None)
         if self._has_steering:
             if steering_scales is None:
@@ -461,9 +501,9 @@ class PreparedBatch:
             steering_scale = gather_token_steering_scale(steering_scales, request, token_positions >= 0)
         else:
             steering_scale = None
-        return Metadata(
+        metadata = Metadata(
             torch.where(live, tokens, 0),
-            (ends - 1).clamp(min=0).to(torch.int64).expand(self.sample_count),
+            (ends - 1).clamp(0, self.tokens - 1).to(torch.int64).expand(self.sample_count),
             torch.cat((torch.zeros(1, dtype=torch.int32, device=ends.device), ends)),
             torch.where(active, b.request_state_rows[slots, 0], 0),
             positions,
@@ -476,6 +516,10 @@ class PreparedBatch:
             self.max_query_tokens,
             steering_scale=steering_scale,
         )
+        return metadata, source_offsets
+
+    def begin(self, totals, *, present):
+        return self._begin(totals, present=present)[0]
 
     def finish(self, metadata):
         self.token_state.consume(metadata.token_ids, metadata.query_start_loc)
@@ -499,10 +543,15 @@ class RotaryBatch(PreparedBatch):
             raise ValueError("three-axis prefill requires uploaded prompt positions")
 
     def begin(self, totals, *, present):
-        metadata = super().begin(totals, present=present)
+        metadata, source_offsets = self._begin(totals, present=present)
         if self.mode == "prefill":
             live = torch.arange(self.tokens, device=metadata.positions.device) < metadata.live_counts[0]
-            rope = torch.where(live[:, None], self.inputs.prefill_positions[:self.tokens], -1)
+            uploaded = (
+                self.inputs.prefill_positions[: self.tokens]
+                if source_offsets is None
+                else self.inputs.prefill_positions[source_offsets]
+            )
+            rope = torch.where(live[:, None], uploaded, -1)
         else:
             # `state_rows` is zero for rows that are inactive or failed validation.
             offset = gather_rotary_offset(self.rotary_offset, metadata.state_rows)
