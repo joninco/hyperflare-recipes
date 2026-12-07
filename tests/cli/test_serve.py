@@ -41,7 +41,8 @@ class Prepared:
             tolist=lambda: [plan.live_rows + plan.snapshots + 1, pages or plan.pages]))}
         packed = bool(plan.speculation is not None and plan.speculation.packed_verification)
         self.signatures = (
-            {"speculative1x2p2": types.SimpleNamespace(packed_token_capacity=2)}
+            {"speculative1x2p2": types.SimpleNamespace(
+                kind="speculative", packed_token_capacity=2, confidence_width=0)}
             if packed else {}
         )
 
