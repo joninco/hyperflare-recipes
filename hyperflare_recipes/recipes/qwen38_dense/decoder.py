@@ -147,14 +147,14 @@ class ResidualNormalizedLayer(torch.nn.Module):
         self.cache_only = bool(cache_only)
 
     def forward(self, hidden_states, normalized, position_embeddings, records=None, *, metadata, delta,
-                slots=None, lengths=None):
+                slots=None, lengths=None, partitions=None):
         layer = self.layer
         if self.cache_only:
             layer.self_attn.write_cache(normalized, position_embeddings=position_embeddings,
                                         metadata=metadata, slots=slots, lengths=lengths)
             return hidden_states, None
         if layer.block_type == "linear_attention":
-            attended = layer.linear_attn(normalized, records=records, metadata=delta)
+            attended = layer.linear_attn(normalized, records=records, metadata=delta, partitions=partitions)
         else:
             attended, _ = layer.self_attn(normalized, position_embeddings=position_embeddings,
                                           metadata=metadata, slots=slots, lengths=lengths)
@@ -176,8 +176,8 @@ class RecurrentAttention(torch.nn.Module):
         super().__init__()
         self.operation = operation
 
-    def forward(self, hidden_states, records=None, *, metadata, **kwargs):
-        return self.operation(hidden_states, records=records, metadata=metadata)
+    def forward(self, hidden_states, records=None, *, metadata, partitions=None, **kwargs):
+        return self.operation(hidden_states, records=records, metadata=metadata, partitions=partitions)
 
 
 def _attention_query_dtype(source, metadata, mode, head_dim):
@@ -385,12 +385,15 @@ class FullAttention(torch.nn.Module):
 class PreparedDecoder:
     def __init__(self, weights, scratch, metadata, pool, *, mode, vocabulary_runtime,
                  coordinator, session, name, workspace, scoring=None, records=None,
-                 vision_state=None, sample=True):
+                 vision_state=None, sample=True, partitions=None):
         if not sample and (mode != "prefill" or scoring is not None):
             raise ValueError("non-sampling decoders require unscored prefill mode")
+        if mode == "extend" and partitions is None:
+            raise ValueError("dense extend decoder requires role partitions for recurrent layers")
+        self.mode = mode
         self.sample = bool(sample)
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
-        self.vision_state = vision_state if mode == "prefill" else None
+        self.vision_state = vision_state if mode in ("prefill", "extend") else None
         self.embedding = PreparedEmbedding(weights.tree.embed_tokens.weight, metadata.token_ids,
             scratch.activations, num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding").functional(session=session, dynamic_inputs=True)
         self.delta = DeltaMetadata.allocate(metadata.starts.numel(), scratch.activations.device,
@@ -459,10 +462,12 @@ class PreparedDecoder:
                           else ("in_proj_qkv", "in_proj_z", "in_proj_ba"))
                 projections = {field: weights.projections[prefix + "linear_attn." + field]
                                for field in (*inputs, "out_proj")}
+                gdn_mode = "decode" if mode == "verify" else ("prefill" if mode == "extend" else mode)
                 layer.linear_attn = RecurrentAttention(PreparedGDN(original.linear_attn, projections, source,
                     scratch.gdn, pool.recurrent(index), self.delta,
-                    mode="decode" if mode == "verify" else mode, session=session,
+                    mode=gdn_mode, session=session,
                     records=records[index] if mode == "verify" else None,
+                    partitions=partitions,
                     name=name + "." + prefix + "gdn", workspace=workspace, projection_workspace=workspace,
                     projection_staging=scratch.quantized,
                     gdn_buffers=None).functional(session=session, dynamic_metadata=True))
@@ -574,7 +579,7 @@ class PreparedDecoder:
             self.pool.layout.row_bytes // 2, channels, columns, 128)
         return counts
 
-    def __call__(self, metadata=None):
+    def __call__(self, metadata=None, *, partitions=None):
         if metadata is None:
             raise ValueError("dense decoder requires metadata")
         m, d = metadata, self._delta_metadata(metadata)
@@ -585,7 +590,23 @@ class PreparedDecoder:
         lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).to(m.lengths.dtype)
         hidden = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
         if self.vision_state is not None:
-            self.vision_state.inject(m, hidden)
+            if self.mode == "extend":
+                if partitions is None:
+                    raise ValueError("dense extend vision injection requires runtime partitions")
+                index = self.vision_state.prefill.vision_token_indices[: hidden.shape[0]]
+                slot = self.vision_state.feature_slot.long().clamp(0, self.vision_state.arena.shape[0] - 1)
+                indices = index.long().clamp(0, self.vision_state.arena.shape[1] - 1)
+                visual = (
+                    (m.positions >= 0)
+                    & partitions.is_prompt
+                    & (index >= 0)
+                    & (index < self.vision_state.arena.shape[1])
+                    & (self.vision_state.feature_slot >= 0)
+                    & (self.vision_state.feature_slot < self.vision_state.arena.shape[0])
+                )
+                hidden.copy_(torch.where(visual[:, None], self.vision_state.arena[slot, indices], hidden))
+            else:
+                self.vision_state.inject(m, hidden)
         records = (GDNLayerRecords.allocate(self.record_layers, self.record_rows, hidden.device,
             key_heads=16, value_heads=48, width=self.record_width) if self.record_layers else None)
         if self.context_capture is not None:
@@ -595,7 +616,7 @@ class PreparedDecoder:
         for index, layer in enumerate(self.layers):
             layer_records = None if records is None or index not in records.layers else records[index]
             hidden, normalized = layer(hidden, normalized, position_embeddings=position_embeddings, records=layer_records,
-                                       metadata=m, delta=d, slots=slots, lengths=lengths)
+                                       metadata=m, delta=d, slots=slots, lengths=lengths, partitions=partitions)
             if index in taps:
                 column = taps.index(index) * hidden.shape[-1]
                 self.context_capture(capture, hidden, column)

@@ -4,20 +4,32 @@
 
 """Native FP8/MXFP4 checkpoint transfers and tensor-parallel partitions."""
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass, replace
 
 import torch
 
 from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
+from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
 
 from .config import ModelConfig, row_shard_attention_encoder_layers
 from .steering import SteeringSidecar
-from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.rebuild_manifest import (
+    CONTAINER_FIELDS,
+    Opaque,
+    PartitionPart,
+    Partitioned,
+    Replicated,
+    annotate_partition,
+    partition_dim0,
+    partition_dim1,
+    weight_container,
+)
 
 
 @weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction'))
@@ -108,7 +120,7 @@ class ModelWeights:
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None):
+             steering_sidecar=None, lcm_shards=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -117,7 +129,8 @@ class ModelWeights:
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
                                  tiered_packer=tiered_packer,
-                                 share_expert_slabs=share_expert_slabs) as loader:
+                                 share_expert_slabs=share_expert_slabs,
+                                 lcm_shards=lcm_shards) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -151,20 +164,25 @@ class ModelWeights:
                 layer_count=len(layers),
             )
         )
-        return cls(config, shard, embedding, norm, head, layers, draft,
-                   allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+        result = cls(config, shard, embedding, norm, head, layers, draft,
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+        annotate_deepseek41_weights(
+            result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
+        )
+        return result
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
-                 share_expert_slabs=False):
+                 share_expert_slabs=False, lcm_shards=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
+        self.lcm_shards = lcm_shards
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
@@ -181,6 +199,17 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch)
+
+    def load_logical_experts(self, prefixes, interval):
+        """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
+        text = self.config.text
+        return self.load_mxfp4_logical_experts(
+            prefixes,
+            hidden_size=text["hidden_size"],
+            intermediate_size=text["moe_intermediate_size"],
+            intermediate_range=interval,
+            projection_names=("w3", "w1", "w2"),
+        )
 
     def _selected_names(self):
         return {name for name in super()._selected_names()
@@ -233,14 +262,16 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
+            expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]
             experts = self.tiered_packer.load_or_ingest(
                 layer,
                 lambda: self.load_experts(
-                    [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
+                    expert_prefixes,
                     interval,
                     scale_compression=None,
                 ),
                 device=self.device,
+                logical_loader=lambda: self.load_logical_experts(expert_prefixes, interval),
             )
         else:
             experts = self.load_experts(
@@ -263,13 +294,426 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             "attn_norm.weight", "ffn_norm.weight")}
         engram = None
         if not draft and layer in text["engram_layer_ids"]:
+            # At world_size=1 lookup stages all 24 heads in natural order 0..23 while row_mapping
+            # addresses the multi-segment LCM table; sharded TP>1 compacts heads in rank_heads order.
+            engram_heads = (
+                range(24)
+                if shard.world_size == 1
+                else EmbeddingHeadPartition.rank_heads(
+                    24, shard.rank, shard.world_size, lcm_shards=self.lcm_shards
+                )
+            )
             engram = {"projection": self.load_linear_columns(prefix + ".engram.wkv",
-                ((head * 256, (head + 1) * 256) for head in range(shard.rank, 24, shard.world_size))),
+                ((head * 256, (head + 1) * 256) for head in engram_heads)),
                 "weight": persistent_copy(self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
                           * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True))}
             if self.engram_full_projection:
                 engram["projection_full"] = self.load_linear_columns(prefix + ".engram.wkv",
                     ((head * 256, (head + 1) * 256)
                      for r in range(shard.world_size)
-                     for head in range(r, 24, shard.world_size)))
+                     for head in EmbeddingHeadPartition.rank_heads(
+                         24, r, shard.world_size, lcm_shards=self.lcm_shards
+                     )))
         return LayerWeights(result, routed, residual, engram)
+
+
+def _annotate_tree(value, spec, *, seen=None) -> None:
+    """Attach ``spec`` to every ``torch.Tensor`` reachable through declared weight containers."""
+    if isinstance(value, torch.Tensor):
+        annotate_partition(value, spec)
+        return
+    if value is None:
+        return
+    if seen is None:
+        seen = set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return
+    seen.add(obj_id)
+    type_key = f"{type(value).__module__}.{type(value).__qualname__}"
+    if type_key in CONTAINER_FIELDS:
+        children = (getattr(value, name) for name in CONTAINER_FIELDS[type_key])
+    elif isinstance(value, Mapping):
+        children = (child for key, child in value.items() if isinstance(key, (str, int)))
+    elif isinstance(value, (tuple, list)):
+        children = iter(value)
+    elif isinstance(value, torch.nn.Module):
+        children = (
+            *(value._parameters.values()),
+            *(value._buffers.values()),
+            *(value._modules.values()),
+        )
+    elif is_dataclass(value) and not isinstance(value, type):
+        children = (getattr(value, f.name) for f in fields(value))
+    else:
+        return
+    for child in children:
+        _annotate_tree(child, spec, seen=seen)
+
+
+def _partition_contiguous_bytes(
+    tensor: torch.Tensor, lcm_shards: int, shard_indices: tuple[int, ...],
+) -> Partitioned:
+    """Build a contiguous physical-byte partition across ``shard_indices``."""
+    count = len(shard_indices)
+    total_bytes = tensor.numel() * tensor.element_size()
+    if count <= 0 or total_bytes % count != 0:
+        raise ValueError(f"tensor byte size {total_bytes} is not divisible by {count} shard indices")
+    part_bytes = total_bytes // count
+    return Partitioned(
+        lcm_shards=lcm_shards,
+        parts=tuple(
+            PartitionPart(
+                shard_index=shard_index,
+                byte_offset=pos * part_bytes,
+                outer_rows=1,
+                outer_stride_bytes=part_bytes,
+                atom_row_bytes=part_bytes,
+            )
+            for pos, shard_index in enumerate(shard_indices)
+        ),
+    )
+
+
+def _partition_2d(
+    tensor: torch.Tensor, lcm_shards: int, shard_indices: tuple[int, ...], *, outer_rows: int,
+) -> Partitioned:
+    """Build a 2D physical-byte partition splitting each of ``outer_rows`` across ``shard_indices``."""
+    count = len(shard_indices)
+    total_bytes = tensor.numel() * tensor.element_size()
+    if outer_rows <= 0 or total_bytes % outer_rows != 0:
+        raise ValueError(f"tensor byte size {total_bytes} is not divisible by outer_rows={outer_rows}")
+    outer_stride_bytes = total_bytes // outer_rows
+    if count <= 0 or outer_stride_bytes % count != 0:
+        raise ValueError(
+            f"outer_stride_bytes {outer_stride_bytes} is not divisible by {count} shard indices"
+        )
+    atom_row_bytes = outer_stride_bytes // count
+    return Partitioned(
+        lcm_shards=lcm_shards,
+        parts=tuple(
+            PartitionPart(
+                shard_index=shard_index,
+                byte_offset=pos * atom_row_bytes,
+                outer_rows=outer_rows,
+                outer_stride_bytes=outer_stride_bytes,
+                atom_row_bytes=atom_row_bytes,
+            )
+            for pos, shard_index in enumerate(shard_indices)
+        ),
+    )
+
+
+def _mxfp8_rows(linear):
+    return getattr(linear, "weight", linear)
+
+
+def _annotate_mxfp8_dim0(
+    linear, lcm_shards: int, shard_indices: tuple[int, ...], *, unpadded: bool,
+) -> None:
+    rows = _mxfp8_rows(linear)
+    count = len(shard_indices)
+    values = rows.values
+    scale_rows = rows.scale_rows
+    scale_mma = rows.scale_mma
+    values_tiled = getattr(rows, "values_tiled", None)
+    if unpadded and values.is_contiguous() and values.shape[0] % count == 0:
+        annotate_partition(values, partition_dim0(values, lcm_shards, shard_indices))
+    else:
+        annotate_partition(values, Opaque())
+    if scale_rows is not None:
+        if (
+            unpadded
+            and scale_rows.is_contiguous()
+            and (scale_rows.numel() * scale_rows.element_size()) % count == 0
+        ):
+            annotate_partition(scale_rows, _partition_contiguous_bytes(scale_rows, lcm_shards, shard_indices))
+        else:
+            annotate_partition(scale_rows, Opaque())
+    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
+    m_local = int(values.shape[0])
+    m_tiles = int(scale_mma.shape[2])
+    if unpadded and m_local % 128 == 0 and m_tiles % count == 0:
+        annotate_partition(scale_mma, _partition_contiguous_bytes(scale_mma, lcm_shards, shard_indices))
+    else:
+        annotate_partition(scale_mma, Opaque())
+    if values_tiled is not None:
+        annotate_partition(values_tiled, Opaque())
+
+
+def _annotate_wo_a(
+    wo_a, lcm_shards: int, shard_indices: tuple[int, ...], *, groups: int, unpadded: bool,
+) -> None:
+    count = len(shard_indices)
+    can_split = unpadded and groups % count == 0
+    # Physical storage is contiguous along the leading group axis for values, scale_rows, and scale_mma.
+    for tensor in (wo_a.values, wo_a.scale_rows, wo_a.scale_mma):
+        if tensor is None:
+            continue
+        if can_split and (tensor.numel() * tensor.element_size()) % count == 0:
+            annotate_partition(tensor, _partition_contiguous_bytes(tensor, lcm_shards, shard_indices))
+        else:
+            annotate_partition(tensor, Opaque())
+    if getattr(wo_a, "values_tiled", None) is not None:
+        annotate_partition(wo_a.values_tiled, Opaque())
+
+
+def _annotate_mxfp8_dim1(
+    linear,
+    lcm_shards: int,
+    shard_indices: tuple[int, ...],
+    *,
+    unpadded: bool,
+    expected_k: int | None = None,
+) -> None:
+    rows = _mxfp8_rows(linear)
+    count = len(shard_indices)
+    values = rows.values
+    scale_rows = rows.scale_rows
+    scale_mma = rows.scale_mma
+    values_tiled = getattr(rows, "values_tiled", None)
+    m_rows, k_local = int(values.shape[0]), int(values.shape[1])
+    in_features = int(getattr(linear, "in_features", k_local))
+    padded_in_features = int(getattr(linear, "padded_in_features", k_local))
+    is_unpadded = (
+        unpadded
+        and padded_in_features == in_features
+        and k_local == in_features
+        and (expected_k is None or k_local == expected_k)
+    )
+    if is_unpadded and values.is_contiguous() and k_local % count == 0:
+        annotate_partition(values, partition_dim1(values, lcm_shards, shard_indices))
+    else:
+        annotate_partition(values, Opaque())
+    if scale_rows is not None:
+        # scale_rows has shape [1, m_rows, k_local // 32], row-major across m_rows rows.
+        if (
+            is_unpadded
+            and scale_rows.is_contiguous()
+            and (scale_rows.numel() * scale_rows.element_size()) % (m_rows * count) == 0
+        ):
+            annotate_partition(
+                scale_rows, _partition_2d(scale_rows, lcm_shards, shard_indices, outer_rows=m_rows),
+            )
+        else:
+            annotate_partition(scale_rows, Opaque())
+    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
+    m_tiles = int(scale_mma.shape[2])
+    if (
+        is_unpadded
+        and k_local % 128 == 0
+        and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
+    ):
+        annotate_partition(
+            scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=m_tiles),
+        )
+    else:
+        annotate_partition(scale_mma, Opaque())
+    if values_tiled is not None:
+        annotate_partition(values_tiled, Opaque())
+
+
+def _annotate_mxfp8_dual_half(
+    linear, lcm_shards: int, shard_indices: tuple[int, ...], *, local_intermediate: int, unpadded: bool,
+) -> None:
+    rows = _mxfp8_rows(linear)
+    count = len(shard_indices)
+    values = rows.values
+    scale_rows = rows.scale_rows
+    scale_mma = rows.scale_mma
+    values_tiled = getattr(rows, "values_tiled", None)
+    if (
+        unpadded
+        and values.is_contiguous()
+        and (values.numel() * values.element_size()) % (2 * count) == 0
+    ):
+        annotate_partition(values, _partition_2d(values, lcm_shards, shard_indices, outer_rows=2))
+    else:
+        annotate_partition(values, Opaque())
+    if scale_rows is not None:
+        if (
+            unpadded
+            and scale_rows.is_contiguous()
+            and (scale_rows.numel() * scale_rows.element_size()) % (2 * count) == 0
+        ):
+            annotate_partition(
+                scale_rows, _partition_2d(scale_rows, lcm_shards, shard_indices, outer_rows=2),
+            )
+        else:
+            annotate_partition(scale_rows, Opaque())
+    if (
+        unpadded
+        and local_intermediate % 128 == 0
+        and (scale_mma.numel() * scale_mma.element_size()) % (2 * count) == 0
+    ):
+        annotate_partition(scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=2))
+    else:
+        annotate_partition(scale_mma, Opaque())
+    if values_tiled is not None:
+        annotate_partition(values_tiled, Opaque())
+
+
+def annotate_deepseek41_weights(
+    weights: ModelWeights,
+    *,
+    lcm_shards: int | None,
+    vocabulary_parallel_sampling: bool = False,
+) -> None:
+    """Attach generic LCM shard partition descriptors to every declared weight tensor."""
+    if lcm_shards is None or lcm_shards <= 1 or lcm_shards % weights.shard.world_size != 0:
+        return
+    shard = weights.shard
+    text = weights.config.text
+    atoms_per_rank = lcm_shards // shard.world_size
+    my_shards = tuple(range(shard.rank * atoms_per_rank, (shard.rank + 1) * atoms_per_rank))
+    replicated = Replicated()
+    opaque = Opaque()
+
+    vocab_size = int(text["vocab_size"])
+    unpadded_vocab = (
+        vocab_size % (lcm_shards * 64) == 0
+        and int(weights.head.shape[0]) * shard.world_size == vocab_size
+    )
+    o_groups = int(text["o_groups"])
+    unpadded_groups = o_groups % lcm_shards == 0
+    intermediate_size = int(text["moe_intermediate_size"])
+    unpadded_intermediate = intermediate_size % (lcm_shards * 32) == 0
+    local_intermediate = intermediate_size // shard.world_size
+
+    annotate_partition(weights.embedding, replicated)
+    annotate_partition(weights.norm, replicated)
+    if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
+        annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))
+    else:
+        annotate_partition(weights.head, opaque)
+
+    def _annotate_layer(layer: LayerWeights, *, draft: bool) -> None:
+        attn = layer.attention
+        _annotate_tree(attn["qkv_a"], replicated)
+        _annotate_mxfp8_dim0(attn["q_b"], lcm_shards, my_shards, unpadded=unpadded_groups)
+        output = attn["output"]
+        _annotate_wo_a(
+            output.wo_a, lcm_shards, my_shards, groups=int(output.groups), unpadded=unpadded_groups,
+        )
+        _annotate_mxfp8_dim1(
+            output.wo_b,
+            lcm_shards,
+            my_shards,
+            unpadded=unpadded_groups,
+            expected_k=int(output.groups) * int(text["o_lora_rank"]),
+        )
+        annotate_partition(attn["q_norm"], replicated)
+        annotate_partition(attn["kv_norm"], replicated)
+        sink = attn["sink"]
+        if unpadded_groups and sink.is_contiguous() and sink.shape[0] % len(my_shards) == 0:
+            annotate_partition(sink, partition_dim0(sink, lcm_shards, my_shards))
+        else:
+            annotate_partition(sink, opaque)
+        for key in ("compressor", "index_k", "index_norm", "index_q", "index_weights"):
+            if key in attn:
+                _annotate_tree(attn[key], replicated)
+
+        exp = layer.experts
+        annotate_partition(exp.router, replicated)
+        annotate_partition(exp.correction, replicated)
+        if exp.vision_correction is not None:
+            annotate_partition(exp.vision_correction, replicated)
+        _annotate_mxfp8_dual_half(
+            exp.shared.gate_up,
+            lcm_shards,
+            my_shards,
+            local_intermediate=local_intermediate,
+            unpadded=unpadded_intermediate,
+        )
+        _annotate_mxfp8_dim1(
+            exp.shared.down,
+            lcm_shards,
+            my_shards,
+            unpadded=unpadded_intermediate,
+            expected_k=local_intermediate,
+        )
+        if draft:
+            _annotate_tree(exp.experts, opaque)
+        elif getattr(exp.experts, "_is_offloaded_layer_scales", False):
+            _annotate_tree(exp.experts, replicated)
+        else:
+            # Resident backbone experts keep replicated unit per-expert scales while packed
+            # weights and block scales follow TP-specific layouts or StridedInitializer.
+            _annotate_tree(exp.experts, opaque)
+            impl = getattr(exp.experts, "_impl", None)
+            if impl is not None:
+                for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
+                    tensor = getattr(impl, attr, None)
+                    if isinstance(tensor, torch.Tensor):
+                        annotate_partition(tensor, replicated)
+
+        _annotate_tree(layer.residual, replicated)
+        if layer.engram is not None:
+            annotate_partition(layer.engram["weight"], replicated)
+            _annotate_tree(layer.engram["projection"], opaque)
+            if "projection_full" in layer.engram:
+                _annotate_tree(layer.engram["projection_full"], opaque)
+
+    for layer in weights.layers:
+        _annotate_layer(layer, draft=False)
+
+    if weights.draft is not None and isinstance(weights.draft, DSparkWeights):
+        draft = weights.draft
+        for layer in draft.layers:
+            _annotate_layer(layer, draft=True)
+        hidden_size = int(text["hidden_size"])
+        quant = getattr(weights.config, "quantization", None) or {}
+        block_shape = quant.get("weight_block_size", [32, 32])
+        block_size = int(block_shape[0]) if block_shape else 32
+        main_rows = main_projection_partition(hidden_size, shard, block_size=block_size)
+        alignment = max(64, block_size)
+        if (main_rows is not None or shard.world_size == 1) and hidden_size % (lcm_shards * alignment) == 0:
+            _annotate_mxfp8_dim0(draft.main_projection, lcm_shards, my_shards, unpadded=True)
+        elif main_rows is None and shard.world_size > 1:
+            _annotate_tree(draft.main_projection, replicated)
+        else:
+            _annotate_tree(draft.main_projection, opaque)
+        _annotate_tree(draft.context_kv, replicated)
+        annotate_partition(draft.main_norm, replicated)
+        annotate_partition(draft.norm, replicated)
+        annotate_partition(draft.markov_embedding, replicated)
+        if draft.confidence_head is not None:
+            annotate_partition(draft.confidence_head, replicated)
+        markov = draft.markov_head
+        if vocabulary_parallel_sampling:
+            if isinstance(markov, torch.Tensor):
+                if unpadded_vocab and markov.is_contiguous() and markov.shape[0] % len(my_shards) == 0:
+                    annotate_partition(markov, partition_dim0(markov, lcm_shards, my_shards))
+                else:
+                    annotate_partition(markov, opaque)
+            elif (
+                hasattr(markov, "values")
+                and hasattr(markov, "scale")
+                and isinstance(markov.values, torch.Tensor)
+                and isinstance(markov.scale, torch.Tensor)
+            ):
+                if unpadded_vocab and markov.values.shape[0] % len(my_shards) == 0:
+                    annotate_partition(markov.values, partition_dim0(markov.values, lcm_shards, my_shards))
+                    annotate_partition(markov.scale, partition_dim0(markov.scale, lcm_shards, my_shards))
+                else:
+                    _annotate_tree(markov, opaque)
+            else:
+                _annotate_tree(markov, opaque)
+        else:
+            _annotate_tree(markov, replicated)
+        if draft.draft_head is not None:
+            # MXFP8 draft heads use row-local 32-element scales; NVFP4 draft heads derive a
+            # shard-local global_scale from the rank's vocabulary slice and stay Opaque.
+            if hasattr(draft.draft_head, "weight") and hasattr(draft.draft_head.weight, "scale_mma"):
+                _annotate_mxfp8_dim0(draft.draft_head, lcm_shards, my_shards, unpadded=unpadded_vocab)
+            else:
+                _annotate_tree(draft.draft_head, opaque)
+    elif weights.draft is not None:
+        _annotate_tree(weights.draft, opaque)
+
+    if weights.vision is not None:
+        _annotate_tree(weights.vision, replicated)
+    if weights.replicated_attention is not None:
+        _annotate_tree(weights.replicated_attention, replicated)
+    if weights.steering is not None:
+        _annotate_tree(weights.steering, replicated)

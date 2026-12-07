@@ -9,6 +9,7 @@ from hyperflare_recipes.components.tiered_moe.experts import PreparedTieredRoute
 from hyperflare_recipes.components.tiered_moe.ops import temporary_expert_loading
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
+    CANONICAL_SEGMENT_MAX_BYTES,
     DEFAULT_COMPLETION_SLOTS,
     DEFAULT_PREDICTOR_MODELS,
     DEFAULT_PREDICTOR_REPOSITORY,
@@ -31,7 +32,10 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     TieredMoeConfig,
     parse_hf_weights_uri,
     quantize_rowwise_int8_packed,
+    repack_w4a8_weight,
     resolve_predictor_weights,
+    unrepack_w4a8_to_logical,
+    unrepack_w4a8_weight,
     validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe.runtime import (
@@ -43,6 +47,7 @@ from hyperflare_recipes.components.tiered_moe.runtime import (
 
 __all__ = [
     "ALIGN_4K",
+    "CANONICAL_SEGMENT_MAX_BYTES",
     "DEFAULT_COMPLETION_SLOTS",
     "DEFAULT_PREDICTOR_MODELS",
     "DEFAULT_PREDICTOR_REPOSITORY",
@@ -69,8 +74,11 @@ __all__ = [
     "TieredMoeRuntime",
     "parse_hf_weights_uri",
     "quantize_rowwise_int8_packed",
+    "repack_w4a8_weight",
     "resolve_predictor_weights",
     "supports_direct_pool_nvfp4",
     "temporary_expert_loading",
+    "unrepack_w4a8_to_logical",
+    "unrepack_w4a8_weight",
     "validate_offload_checkpoint",
 ]

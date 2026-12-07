@@ -1,376 +1,189 @@
-# Model development
+# Recipe and component development
 
-Recipes in `hyperflare_recipes/recipes/` own model composition, checkpoint mapping, state
-layouts, and graph preparation. Shared model execution mechanisms belong in
-`hyperflare_recipes/components/` (Helios-ABI runtime interface components live in `ignition/components/` in Flare). Each recipe package's `recipe.py` defines `RECIPE`, a
-`Recipe` from [the declaration module](https://github.com/NVIDIA/hyperflare-inference/blob/main/ignition/declaration.py) that
-names its checkpoints, serving range, memory costs, sampling defaults, and
-`RecipeParameters` declaration; `recipes()` in `hyperflare_recipes/recipes/__init__.py` lists the declarations
-the Ignition CLI offers. Follow [repository guidance](../AGENTS.md),
-[preparation development](preparation-development.md), and the relevant
-[model preparation and serving instructions](model-preparation.md).
-Performance changes also require [GPU performance work](performance-work.md).
+This guide covers `hyperflare-recipes`-specific contracts: `RecipeParameters`,
+reusable components in `hyperflare_recipes/components/`, recipe frontend assets,
+and qualification harnesses. Shared engine contracts live in
+`NVIDIA/hyperflare-inference`:
 
-## Recipe parameters
+- [Core model development](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/model-development.md):
+  canonical Transformers semantics, weight precision, projection fusion,
+  prompt-renderer invariants, and width-one speculative decode.
+- [Core preparation development](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/preparation-development.md):
+  b12x tuning batches, persistent `CoreStorage` arenas, compiler-owned serving
+  temporaries, TP compilation, runtime patches, and native core export.
+- [GPU performance work](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/performance-work.md):
+  measurement discipline, comparative `flare run` baselines, and cross-model
+  scratch planning.
+- [Direct execution](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/direct-execution.md):
+  diagnostic `ignition debug-serve --direct [--eager]` fault isolation.
 
-Every recipe declares a frozen `RecipeParameters` instance (`ignition.parameters`)
-on `Recipe.parameters`. That instance is the single source of truth for the
-recipe's command-line flags, `MODEL --help` output, defaults, bounds and choices,
-cross-field validation, memory/topology planning adjustments, startup status
-summary, `Plan.to_dict()`, `reproduction_args`, and `PreparationManifest`
-entries:
+## Recipe declarations and `RecipeParameters`
 
-- Attach core Helios-ABI capabilities (`SpeculationParameters`,
+Each recipe package under `hyperflare_recipes/recipes/` defines `RECIPE` (and
+optional sibling recipes such as `MINI_RECIPE` or `QWEN4_35B_RECIPE`), a
+`Recipe` from
+[`ignition/declaration.py`](https://github.com/NVIDIA/hyperflare-inference/blob/main/ignition/declaration.py),
+registered in [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py).
+Keep `recipe.py` free of PyTorch and GPU imports so `ignition export MODEL --help`
+and offline CLI planning run without loading CUDA dependencies.
+
+Every recipe attaches a frozen `RecipeParameters` instance (`ignition.parameters`)
+to `Recipe.parameters`. That instance is the single source of truth for CLI
+flags, `MODEL --help`, defaults, bounds/choices, cross-field validation,
+planning/memory adjustments, startup summaries, `Plan.to_dict()`,
+`reproduction_args`, and `PreparationManifest` entries:
+
+- Attach core Helios-ABI capability groups (`SpeculationParameters`,
   `VisionParameters`, `PromptLogprobsParameters`, `MixedPrefillParameters`) from
-  `ignition.parameters` when the recipe supports them, or leave them `None`.
-- Compose reusable recipe-domain parameter groups from
-  [hyperflare_recipes/parameters.py](../hyperflare_recipes/parameters.py)
-  (`NativeDenseActivationsParameters`, `StreamOverlapParameters`,
-  `ContextParallelParameters`, `HybridContextParallelParameters`,
-  `ExpertScaleCompressionParameters`, `OnlineMXFP8Parameters`,
-  `DraftQuantizationParameters`).
-- Put options owned by a single recipe on a recipe-local `RecipeParameters`
-  subclass in that recipe's `recipe.py` using `param(...)`, and override hooks
-  (`validate`, `filter_world_sizes`, `adjust_weights_bytes`, `adjust_rank_costs`,
-  `manifest_parameters`, `reproduction_args`) only where the recipe needs
-  model-specific constraints or memory accounting.
-- Keep `recipe.py` free of PyTorch and GPU imports so `ignition export MODEL --help`
-  and offline CLI parsing run without loading CUDA dependencies.
-- Embed `parameters` directly on each recipe's `PreparationConfig` (subclassing
-  `BasePreparationConfig` in `ignition.preparation.bootstrap`) and construct it
-  from `plan` via `common_preparation_kwargs`.
+  `ignition.parameters` when supported, or leave them `None`.
+- Compose reusable recipe-domain groups from
+  [`hyperflare_recipes/parameters.py`](../hyperflare_recipes/parameters.py):
+  - `NativeDenseActivationsParameters` (`--native-dense-activations`)
+  - `PackedPrefillParameters` (`--packed-prefill` / `--no-packed-prefill`,
+    default off, shared `W_req = 128` text-only `TERMINAL_PREFILL` catalog)
+  - `StreamOverlapParameters` (`--no-stream-overlap`)
+  - `ContextParallelParameters` (`--no-context-parallel`) and
+    `HybridContextParallelParameters` (`--dcp-size`)
+  - `ExpertScaleCompressionParameters` (`--expert-scale-compression native|csf`)
+  - `OnlineMXFP8Parameters` (`--online-mxfp8`, `--online-mxfp8-scope`)
+  - `DraftQuantizationParameters` (`--draft-head-quantization`,
+    `--draft-body-quantization`, `--markov-head-quantization`)
+  - `TieredMoeOffloadParameters` (`--enable-offload`, `--offload-only`,
+    `--offload-predictor auto|learned|direct|none`,
+    `--offload-predictor-weights`, `--offload-extents-dir`): on SM120/SM121
+    packed FP4 MoE recipes, `--enable-offload` exports one unified core with
+    fixed-residency and 3-tier offload deployments sharing 4 KiB-aligned
+    routed-expert slabs (add `--offload-only` to omit the resident deployment,
+    which clamps omitted concurrency/speculation defaults to leaner offload
+    bounds).
+- Put single-recipe options on a recipe-local `RecipeParameters` subclass via
+  `param(...)`, overriding hooks (`validate`, `filter_world_sizes`,
+  `adjust_weights_bytes`, `adjust_rank_costs`, `manifest_parameters`,
+  `reproduction_args`) only where needed.
+- Subclass `BasePreparationConfig` (`ignition.preparation.bootstrap`) and embed
+  `plan.parameters` via `common_preparation_kwargs`. `PreparationManifest`
+  serializes exclusively from resolved `RecipeParameters` and checkpoint
+  provenance.
 
-## Canonical model structure and semantics
+## Reusable model components
 
-- Treat Transformers as the canonical source for model structure and semantics.
-  Preserve its forwards where their tensor layouts, state handling, and emitted
-  GPU work fit the serving contract. Avoid independently reproducing model
-  logic that can be reused directly.
-- Inspect the installed model's actual call sites before choosing an extension
-  point. Prefer attention, mask, expert, kernel, and loading interfaces when
-  their contracts fit. Interface availability does not imply that every model
-  uses it or that it controls the entire operation we need to optimize.
-- Replace the smallest coherent module that gives control over the required
-  dataflow. A whole attention module may need replacement to avoid expanding
-  latent KV or constructing dense masks before the attention dispatcher. A
-  whole MoE module may need replacement to overlap shared and routed experts.
-- Use instance-local module replacement or supported construction hooks when
-  sufficient. Avoid global monkey patches and Transformers forks without a
-  concrete need. Do not force b12x through a Transformers integration that adds
-  complexity without improving reuse or execution.
-- Judge reuse by the GPU work it records and the semantics it preserves.
-  Python dispatch during preparation and capture is not per-token overhead
-  during native graph replay. A canonical forward is not inherently too slow,
-  and a rewritten forward is not inherently faster.
+Keep model-specific composition, checkpoint mapping, state layouts, and graph
+catalogs in `hyperflare_recipes/recipes/`, and place reusable b12x/Triton/CUDA
+building blocks in `hyperflare_recipes/components/` so recipes can compose them
+independently without a shared model framework:
 
-## Sampling and frontend metadata
+- **Projections, MoE, and offload:** `linear.py` (`UnquantizedProjection` for
+  BF16 weights with FP32 accumulation/output; `QuantizedProjection`),
+  `moe.py`, `moe_sm103.py`, `sm103_nvfp4_csf_moe.py`, `megamoe*.py` (SM103
+  MegaMoE using the external `local-inference-lab/DeepGEMM` fork at preparation
+  time), `tiered_moe*` / `tiered_moe_offload.py`, and `sm103_expert_mover.py`.
+- **Overlap, fusion, and TP collectives:**
+  - `expert_overlap.py` (`ConcurrentSharedExpert`) and `projection_overlap.py`
+    (`ConcurrentProjectionChain`) manage auxiliary-stream forks and joins with
+    explicit pending records exposed to Inductor. `ConcurrentSharedExpert(...,
+    defer_launch=True)` records routed kernels before shared kernels; measure
+    both orderings in the complete model graph (DeepSeek V4.1 records shared
+    first at 1–4 rows and routed first at larger capacities, but crossovers are
+    geometry-dependent).
+  - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
+    `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
+    vocabulary partitions across TP ranks before designated-rank sampling.
+  - On Qwen3.8 Flash, QSA index projection/selection overlaps QKV projection,
+    normalization, RoPE, and KV writes on single-host PCIe paths (through 16
+    rows unsharded, and for group-split sharded QSA decode capacities), while
+    multi-host RoCE TP2 and TP4 runs execute group-split sharded QSA serially on
+    the single captured stream.
+- **Batching, speculation, and steering:** `paged_batch.py` (`PreparedBatch`,
+  `RotaryBatch`), `packed_prefill.py` (shared `W_req = 128` packed
+  `TERMINAL_PREFILL` catalog and schema guards), `mixed_batch.py`
+  (`PreparedMixedBatch`, `PreparedMixedGeneration`, enforcing `cu[prefill_row]`
+  indexing and cross-role duplicate-slot rejection), and `dspark.py`
+  (`PreparedFeedbackCapture`, `PreparedContext`) support additive packed
+  multi-request text-only prefill (`B >= 2`, see
+  [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md))
+  and shared `MIXED` prompt/decode batching. `steering.py` implements
+  per-request subspace steering sidecars driven by
+  `core_parameters.steering_scale` in `[0, 1]`.
+- **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
+  catalogs on identical devices with matching scratch limits,
+  `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed
+  component keys and fingerprints via `CollectivePreparation.gather_tuning_metadata`,
+  sharding identical local components first and running remaining rank-private
+  or collective requests afterward while non-owning ranks still join completion
+  and failure relays.
+- **Temporary lifetimes:** Prefer invocation-local tensors allocated in compiled
+  forwards over caller-owned scratch pools. Step, Muse, and MiMo retain
+  caller-owned graph-buffer pools whose cursors must reuse storage only after
+  the last consumer while keeping concurrent branches and draft context
+  disjoint. Preserve model-specific retention boundaries (Qwen image validation
+  before active metadata and prefill target residuals through feedback
+  absorption; recurrent correction/compressor records through accepted-state
+  commit; DeepSeek bounded decoder suffix disjoint from full prefill).
 
-- Agents adding or changing a recipe must read the model card and manually verify
-  its recommended sampling parameters for the default serving mode. Declare the
-  complete defaults as the recipe's `SamplingDefaults` (`Recipe.sampling_defaults`)
-  and cite the recommendation at that
-  declaration. Never infer sampling policy from `generation_config.json`,
-  `config.json`, Transformers defaults, or another model. Model-card recommendations
-  take precedence over conflicting config files; unspecified filters are disabled
-  and penalties are neutral. Declare optional inclusive sampling ranges
-  (`SamplingRange` entries in `SamplingDefaults.ranges`) only from
-  the model author's recommendations. Clamp request distribution parameters to
-  those ranges; an absent range fixes the parameter at its declared default.
-  Seed remains request-controlled.
-- Ignition validates checkpoint configuration for structural data, including
-  EOS and template tokens, image preprocessing, and vision position geometry.
-  Export only the fields Helios consumes in first-class Protobuf messages.
-  Runtime assets are the tokenizer and chat template; do not export raw generation,
-  tokenizer, processor, or model configuration files in a core. Helios consumes prepared
-  settings without per-model sampling policy or config-file interpretation.
+## Sampling and frontend assets
 
-Ignition obtains upstream chat templates from the user's downloaded Hugging Face
-checkpoint. Bundled `assets/*.patch.json` files contain only message-mark insertion
-offsets and exact source/result SHA-256 hashes, plus the pinned HF source location.
-They contain no upstream template text. `annotated_template_asset` in
-`ignition/preparation/frontend.py` rejects changed source bytes
-and supplies the annotated text to native export without modifying the checkpoint.
-Step's inference transformation (`hyperflare_recipes/recipes/step5/frontend.py`) replaces
-the template's `generation`/`endgeneration` training-span tags before applying
-its insertion patch. Kimi K3 and K3.1 bundle their segmented XTML templates as
-project code in `hyperflare_recipes/recipes/kimi3/assets/chat_template.jinja` and
-`hyperflare_recipes/recipes/kimi31/assets/chat_template.jinja`;
-their upstream reference is a Python encoder, not a Jinja template. DeepSeek V4
-and V4.1 use programmatic Rust encoders and have no template asset.
+Follow
+[sampling and frontend metadata](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/model-development.md#sampling-and-frontend-metadata)
+and
+[prompt renderers and checkpoint boundaries](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/model-development.md#prompt-renderers-and-checkpoint-boundaries)
+in `NVIDIA/hyperflare-inference`: verify `Recipe.sampling_defaults` manually
+against each model card (citing the source at the declaration; never infer from
+`generation_config.json` or another model) and declare `SamplingDefaults.ranges`
+only from author recommendations.
 
-Gemma 4 fetches Google's canonical chat templates for every supported publisher
-and quantization using the configured hub cache.
-`hyperflare_recipes/recipes/gemma4/assets/chat_template.google-e2b-e4b.patch.json`
-serves E2B/E4B; `chat_template.google.patch.json` serves 12B/26B-A4B/31B. The sources are
-[Google E4B at ee0ef602](https://huggingface.co/google/gemma-4-E4B-it/blob/ee0ef6023621cff504d758262d4e04895a5af4a2/chat_template.jinja)
-and [Google 26B-A4B at 4d7ae498](https://huggingface.co/google/gemma-4-26B-A4B-it/blob/4d7ae4984b7db7de8f8457170b3f1a419ee76d52/chat_template.jinja),
-with message-boundary annotations. Preparation selects by model hidden size:
-1536/2560 for E2B/E4B and 2816/3840/5376 for 26B-A4B/12B/31B. The larger models
-append an empty thought channel when thinking is disabled. Publisher-supplied
-templates do not select rendering behavior. Helios normalizes JSON-string tool
-arguments into objects before rendering. Tests compare the assets with the pinned
-Google sources and exercise prompt bytes, reasoning, tool rounds, and cache boundaries.
+Recipe frontend asset conventions in this repository:
 
-Frontend tests use externally prepared templates instead of redistributing upstream
-sources as test fixtures. Fetch the pinned files with your Hugging Face access and
-prepare them before running the recipe template tests (no model weights are fetched):
+- **Insertion patches (`assets/*.patch.json`):** Bundled patch files store only
+  message-mark offsets, pinned HF source location, and exact source/result
+  SHA-256 digests—never upstream template text.
+- **Step-5 (`hyperflare_recipes/recipes/step5/frontend.py`):** Replaces
+  `generation`/`endgeneration` training-span tags before applying its patch.
+- **Kimi K3 and K3.1:** Bundle segmented XTML templates as project code in
+  `hyperflare_recipes/recipes/{kimi3,kimi31}/assets/chat_template.jinja`.
+- **DeepSeek V4 and V4.1:** Use programmatic Rust encoders (`deepseek-recipe` in
+  Helios) with no template asset.
+- **Gemma 4:** Fetches Google's canonical templates via the hub cache for every
+  publisher/quantization, selected by hidden size:
+  `chat_template.google-e2b-e4b.patch.json` (`google/gemma-4-E4B-it@ee0ef602`)
+  for 1536/2560 (E2B/E4B) and `chat_template.google.patch.json`
+  (`google/gemma-4-26B-A4B-it@4d7ae498`) for 2816/3840/5376 (12B/26B-A4B/31B,
+  appending an empty thought channel when thinking is disabled).
+- **GLM-5.3 calibrated checkpoint (`glm-5.3-flash-nvfp4`):** Fetches the
+  canonical template from `zai-org/GLM-5.3-Flash@46a050be` rather than using the
+  checkpoint's bundled copy (which writes literal `None` for null-content
+  tool-only messages).
+
+To run recipe template-patch tests, populate `FLARE_TEST_TEMPLATE_DIR` using
+`tests/frontend/prepare_templates.py` from `NVIDIA/hyperflare-inference` (fetches
+pinned templates only, no weights):
 
 ```sh
-python tests/frontend/prepare_templates.py --output /tmp/flare-test-templates
-export FLARE_TEST_TEMPLATE_DIR=/tmp/flare-test-templates
-pytest tests/preparation/test_template_patches.py
-cargo test --manifest-path helios/Cargo.toml --features server --lib frontend::
-cargo test --manifest-path helios/Cargo.toml --features server --test message_boundaries
+python /path/to/flare/tests/frontend/prepare_templates.py --output /tmp/flare-test-templates
+FLARE_TEST_TEMPLATE_DIR=/tmp/flare-test-templates \
+  .venv/bin/python -m pytest tests/preparation/test_template_patches.py tests/recipes/test_frontend_fixtures.py -q
 ```
 
-Use `--hub-cache PATH` for a different HF cache and `--recipe NAME` to prepare
-selected recipes. `FLARE_TEST_TEMPLATE_DIR` is read only by tests. Actual checkpoint
-tokenizer comparisons require their documented checkpoint assets.
+## Qualification and performance harnesses
 
-## Prompt renderers and checkpoint boundaries
+Comparative serving benchmarks against other runtimes must use exported cores
+through `flare run` (never `ignition debug-serve`). Within this repository, use:
 
-Every model integration must provide prompt rendering, tokenization, image
-ordering, and reusable-prefix endpoints through the shared native frontend.
-These requirements apply to text Jinja, segmented Jinja, and programmatic Rust
-encoders. A plausible generated answer does not establish frontend correctness.
-Follow the [frontend metadata contract](https://github.com/NVIDIA/hyperflare-inference/blob/main/helios/model-contract.md#frontend-implementations)
-and [native frontend interfaces](https://github.com/NVIDIA/hyperflare-inference/blob/main/helios/README.md#native-frontend).
-
-### Canonical prompt semantics
-
-- Identify the exact checkpoint tokenizer and authoritative template or encoder
-  revision. Preserve prompt bytes, token IDs, special-token treatment, whitespace,
-  tool serialization, reasoning history, generation headers, and continuation
-  behavior. A deliberate inference transformation needs an explicit semantic
-  requirement and independent reference tests.
-- Render the normalized conversation supplied by the shared request path.
-  Protocol decoding, instruction lowering, and tool-result normalization belong
-  in shared code. Renderer selection describes prompt syntax; it must not select
-  scheduling, cache policy, or model execution behavior.
-- Return image sources in the same order as their rendered placeholders. If
-  normalization reorders tool results, move each result's images with its text.
-  Preserve the tokenizer's distinction between ordinary text and special tokens,
-  including literal special-token spellings in user and tool content.
-- Explicit request options override prepared defaults. Validate unsupported
-  options and malformed content explicitly. Preserve previously exported
-  cores' renderer selection, absent-field defaults, and prepared semantics.
-
-### Complete-message endpoints
-
-- Render the conversation once and record endpoints while producing its output.
-  Tokenize each required text or ordinary/special-token segment once, except that
-  a Jinja prompt region whose request text spells a control token is encoded a
-  second time. Do not recover boundaries by rendering or tokenizing every
-  conversation prefix, searching for message text, or inserting marker text into
-  the prompt.
-- Record the completed preamble and every completed normalized message in output
-  order, including system, assistant, and tool messages where supported. A merged
-  user run has the endpoint of the merged message; reordered results have
-  endpoints in rendered order. Include closing wrappers and separators belonging
-  to a completed message, and exclude the open assistant generation header.
-- Text renderers report UTF-8 byte positions, not character counts or token IDs;
-  segmented Jinja reports segment counts as specified below. Shared boundary
-  mapping uses the full encoding's untrimmed offsets and accepts
-  an exact cut only when every preceding token ends at or before it and every
-  following token starts at or after it. Omit an exact cut crossed by a BPE token
-  or overlapping Unicode spans; do not round it to a nearby token or cache page.
-- The frontend's final token endpoints must be sorted, unique, and strictly
-  inside the prompt. Continuation truncation must exclude later endpoints. Image
-  expansion must shift endpoints with the token stream without splitting an
-  atomic image span. The scheduler owns prompt/terminal checkpoints and complete
-  state capture; renderers supply positions, not cache-management instructions.
-
-### Jinja integration
-
-- Export an annotated recipe template in the core. Removing its mark annotations must
-  reproduce the authoritative template bytes, including any explicitly supported
-  inference transformation. Preserve Jinja whitespace-control behavior and test
-  actual rendered output; source equality alone does not validate placement.
-- Text templates use `{% mark %}` to record a zero-output byte position.
-  Templates producing token segments use `{% mark expression %}`, where the
-  expression is the number of completed segments. For example,
-  `{% mark ns.segments | length %}` refers to segment entries, not bytes in the
-  serialized JSON representation. Preserve each segment's `allow_special` value.
-- Normalized image blocks carry `image_index`. A token-segment template that
-  reorders images must emit that index on each image segment, covering every
-  source exactly once. Helios applies the same order to image sources and their
-  checkpoint hints. Templates without image indices retain input image order.
-- Place marks at root output sites after a completed preamble or message.
-  Marks inside macros, captured assignments, or filter blocks are forbidden;
-  mark the root call site after the helper returns. Handle each output branch,
-  including tool-only messages and empty content with nonempty framing.
-- Name in the template text or in a recipe default every control token the
-  template writes. An added token that is neither special, named there, nor a
-  marker the recipe's prepared frontend contract names (its reasoning
-  delimiters and terminal markers, the markers of its tool-call parser kind,
-  and its image tokens) is lexical: request text that spells it tokenizes to
-  that token. A control assembled from request fields (for example
-  `'<|' + role + '|>'`) counts as request text.
-- Verify the recipe exports the annotated asset and Helios loads it through the
-  shared compiler. Do not bypass the missing-annotation error or add a broad
-  template fallback. Compatibility substitutions must match the exact template
-  bytes of an existing supported core.
-
-### Programmatic encoder integration
-
-- Use the authoritative encoder where available. Expose normalized-message byte
-  endpoints from its actual append loop, and adapt them through the shared
-  tokenizer/boundary path. Avoid a parallel implementation of the encoder's
-  formatting or normalization solely to discover positions.
-- Carry positions through system insertion, adjacent-message merging, tool-result
-  sorting, and wrapper emission. Keep image sources, message text, and endpoint
-  ownership together through those operations. Both Jinja and native encoders
-  must satisfy the same complete-message and token-boundary invariants.
-- Maintain required upstream changes as focused commits in a pinned dependency
-  fork. Keep related crates' revisions and shared types coherent, preserve the
-  upstream license, and document dependency updates. Compare against the
-  independent upstream renderer when changing prompt behavior; calling the same
-  patched encoder through another adapter is not an independent reference.
-
-### Content-block checkpoint hints
-
-For requests carrying advisory block hints, every supported rendering mode must
-satisfy these requirements:
-
-- Decode protocol-specific fields into neutral message/block positions before
-  rendering. Hints must not alter prompt bytes, token IDs, image order, reasoning
-  state, or explicit request options, and must not reach model-visible output.
-  Requests from protocols that do not supply hints retain their ordinary behavior.
-- Preserve block identity through normalization and rendering. Carry positions
-  through byte-preserving concatenation, captures, macros, segment construction,
-  and trimming where their output positions remain defined. Repeated equal text
-  must not cause a hint to move to a different block. Never guess a position after
-  an unmappable transformation.
-- Cover text blocks, supported image blocks, and whole tool results. A tool-result
-  endpoint includes its closing wrapper; an image endpoint must survive atomic
-  image expansion. Text-only coverage does not establish image or segmented
-  renderer support. Report unsupported cases explicitly rather than silently
-  treating an accepted hint as implemented.
-- Keep advisory cuts distinct from exact message marks. A hint may use the last
-  safe complete-token prefix before its byte endpoint; it must not weaken exact
-  message-boundary validation or change scheduler/cache policy.
-- Preserve an unhinted path without hint-specific string copies or per-value
-  hint allocations. Measure unhinted latency and allocations when changing shared
-  rendering machinery; protocol-specific decoding alone does not isolate its cost.
-
-### Required validation
-
-1. Compare the production renderer with the pinned authoritative reference using
-   the actual template/encoder and checkpoint tokenizer. Check rendered bytes,
-   token IDs, image order, supported options, and expected errors. Exercise
-   system/developer lowering, user and assistant turns, reasoning on/off where
-   supported, tool choices, multiple/reordered results, and continuation.
-2. Test boundary behavior with empty and repeated content, UTF-8, whitespace/BPE
-   joins, merged users, wrappers, generation headers, and image expansion.
-   For block hints, include a stable history plus a changing suffix inside one
-   user message; assert the expected extra cut and identical hinted/unhinted
-   prompts. Exercise captures and macros with the real recipe template, and
-   segmented and image paths where supported. Synthetic tokenizers are useful
-   edge-case tests but do not establish checkpoint-tokenizer parity.
-3. Exercise the native request preparation used by each supported HTTP protocol
-   and load the exported core's frontend assets/settings. Validate older
-   cores when changing their loading or default semantics.
-4. Demonstrate repeated-prompt and changed-suffix cache reuse through the actual
-   service, including ordinary and speculative execution where supported. Check
-   consumed-prefix accounting and continuation correctness. Frontend CPU tests
-   alone do not establish runtime cache reuse or a serving performance gain.
-   Report missing checkpoints, unrun hardware paths, and skipped tests explicitly.
-
-Use [frontend fixtures](../tests/frontend),
-[native boundary tests](https://github.com/NVIDIA/hyperflare-inference/blob/main/helios/tests/message_boundaries.rs),
-[native encoder/request tests](https://github.com/NVIDIA/hyperflare-inference/blob/main/helios/tests/deepseek_requests.rs), and
-[HTTP protocol tests](https://github.com/NVIDIA/hyperflare-inference/blob/main/tests/server/test_protocols.py) as starting points.
-Keep ordinary tests and measurements; do not add development audit artifacts.
-
-## Weight formats and arithmetic precision
-
-- **Read quantization from checkpoint metadata.** Use `config.json` declarations
-  to choose supported weight formats. Keep geometry and encoding validation
-  explicit; do not hardcode a checkpoint's per-layer precision assignments.
-  Ordinary NVFP4, CSF NVFP4, and MXFP4 expert storage use the same b12x MoE
-  execution API. Dense weight formats likewise share `blockscaled.mm`; format
-  handling belongs in loading and preparation, not recipe inference branches.
-  Group NVFP4 projections only when their weight and activation global scales
-  match exactly; concatenate the original packed rows and block scales without
-  changing calibration. Reject incompatible groups or retain separate projections.
-  Never silently rescale or requantize weights to make a fusion possible.
-- **Separate weight storage from arithmetic precision.** Keep BF16 weights in
-  BF16 when the required accumulation/output is FP32; use
-  [UnquantizedProjection](../hyperflare_recipes/components/linear.py) for that contract. Do not
-  expand router weights to FP32 merely because routing requires FP32 logits.
-  Preserve genuinely FP32 checkpoint weights and model-required arithmetic.
-- **Let b12x select activation precision and kernels.** Use
-  `QuantizedProjection(..., activation_mode="auto")` where the model's numerical
-  contract permits it. Packed FP4/FP8 weights do not imply quantized activations
-  are fastest at every row count. Keep production autotuning enabled and do not
-  pin tile shapes, split-K, MoE plans, or a GEMM implementation to conceal an
-  integration defect. Check what the selected plan actually executes.
-
-## Projection fusion, overlap, and tensor parallelism
-
-- **Fuse projections sharing an input.** Pack compatible weights once during
-  loading, including their quantization scales and TP slices. Candidates include
-  Q/K/V, MLP gate/up, MLA query/KV low-rank inputs, and recurrent attention's
-  Q/K/V, beta, and forget-gate input projections. Preserve each output's model
-  semantics and calibrated scales. Inspect the full dependency chain rather
-  than reproducing one kernel call per canonical module.
-  DeepSeek V4 and V4.1 pack all draft layers' context KV projections into one
-  projection of the normalized target feedback. Per-layer normalization, rotary
-  embedding, and accepted-token cache writes consume slices of the packed output.
-- **Allocate temporary values in the forward.** Pass local activations, metadata,
-  outputs, and workspaces explicitly between prepared components. Expose custom
-  operator reads, writes, and aliases so Inductor can plan reuse. Keep weights,
-  native inputs and outputs, cache history, and transport storage under explicit
-  ownership. Release declaration examples and tuning workspace before compilation.
-  Follow [serving temporary lifetimes](preparation-development.md#serving-temporaries-and-concurrent-lifetimes).
-- **Respect layouts after fusion.** A column slice of a fused output can be
-  contiguous for batch one and strided for multiple rows. Check downstream b12x
-  input, output, stride, and alignment contracts for every graph capacity.
-  Allocate required staging tensors in the forward and pass them to the operator.
-  Keep layout conversions visible to compilation.
-- **Overlap independent branches.** Shared experts should be considered for
-  overlap with routing and routed experts; recurrent output-gate projections
-  can overlap independent input projections. Use
-  [ConcurrentSharedExpert](../hyperflare_recipes/components/expert_overlap.py) and
-  [ConcurrentProjectionChain](../hyperflare_recipes/components/projection_overlap.py) where their
-  contracts fit. Measure the relevant row capacities: branches competing for
-  bandwidth or SM capacity can make overlap slower. Graph node construction
-  order also affects scheduling. `ConcurrentSharedExpert(..., defer_launch=True)`
-  records routed kernels before shared kernels while preserving the fork and
-  join dependencies; measure this ordering in the complete model graph.
-  DeepSeek V4.1 records shared kernels first at capacities of one through four
-  rows, and routed kernels first at larger overlapping decode, verification,
-  and draft capacities. Other recipes use their own shape- and kernel-dependent
-  ordering; a crossover measured for one expert geometry does not establish
-  another geometry's crossover.
-- **Make overlap safe through compilation.** Carry each branch's source, outputs,
-  encoded planes, and workspaces in an explicit pending record through its join.
-  The fork waits for input production, and the join precedes output consumption
-  or storage reuse. Pass the main-stream dependency to the join and expose every
-  operand's reads, writes, and aliases to Inductor. Use
-  [ScratchArena.register_parallel](https://github.com/NVIDIA/hyperflare-inference/blob/main/ignition/preparation/scratch.py) to size
-  concurrent preparation workspaces. Allocate serving temporaries in the forward.
-- **Shard the vocabulary projection under TP.** Use
-  [PreparedVocabularyProjection](../hyperflare_recipes/components/vocabulary.py) to project
-  contiguous vocabulary partitions and gather logits before designated-rank
-  sampling. Keep all ranks participating, including resume and other paths
-  that produce logits. Respect the collective's supported geometry and retain
-  its resources through native execution. A large head on one rank can dominate
-  otherwise sharded decode.
-- **Fuse residual and normalization boundaries.** Use b12x fused residual,
-  normalization, activation, and mHC operations when their rounding matches the
-  model contract. Consider adjacent layers as well as operations within a
-  layer; [PreparedMHC](../hyperflare_recipes/components/mhc.py) supports fused post/pre mixing.
-  Avoid materializing an intermediate solely because a Python module ends.
-
-## Speculative decode
-
-- **Capture zero-draft rounds as decode.** Verification width one contains only
-  the pending target token. Use ordinary decode attention and direct cache updates;
-  do not inherit prefill kernels, speculative staging, or draft rollback work
-  merely because the graph belongs to the speculative catalog. Retain the draft
-  context updates and recurrent metadata required to alternate with wider rounds.
-  Compare the complete width-one graph against ordinary decode, attribute any
-  extra cost, and test transitions in both directions with partial/inactive rows
-  and cache-boundary crossings. Apply this check in each recipe's
-  preparation and tests.
+- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `kimi-k3.1-pro`, and
+  `nemotron-bolt-24gb` (`benchmark_world_sizes` on `Recipe`); times complete
+  speculative rounds or `--prefill --prefill-chunk-size N` chunks with CUDA
+  events without export or HTTP ([benchmark CLI](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md#gpu-graph-latency-benchmark)).
+- **`qualify/gpu_replay.py` and `qualify/replay_floor.py`:** Measure complete
+  multi-rank GPU graph duration (including vocabulary projection, collectives,
+  and sampling) and replay floor. `--check-compiled` compares logits, completion
+  records, and final request/hybrid/KV state over 256 steps against uncompiled
+  graphs (requires deterministic kernels; nondeterministic reductions use
+  repeatability bounds).
+- **Component & subsystem benchmarks:**
+  - `scripts/benchmark_csf_conversion.py --snapshot PATH [--tp-size N --tp-rank R]`
+    measures CSF scale reads, GPU regrouping, native preparation, and upload.
+  - `scripts/benchmark_qwen38_moe.py`, `scripts/benchmark_inkling2_mini_experts.py`,
+    `scripts/benchmark_minimax_graph.py`, and `scripts/benchmark_server.py`.
+- **Qualification & parity drivers:** `qualify/host_cache.py`,
+  `qualify/host_cache_isolation.py`, `qualify/inkling2_mini_{reference,vision_reference,logits}.py`,
+  `qualify/muse_spark_{logits,reference_layers}.py`, `tools/kimi31_draft_probe.py`,
+  `tests/components/test_ple_delivery_cuda.py`, and `tests/recipes/test_qwen38_ple.py`.

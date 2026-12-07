@@ -1,229 +1,200 @@
 # Commit design review
 
-Every commit requires review of its staged diff and final commit message against
-the principles below.
-They summarize [the core design](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/core-design.md) and [repository guidance](../AGENTS.md).
-Consult those specifications for details relevant to the change.
+Every commit requires reviewing its staged diff and final commit message against
+this self-contained checklist. Full architectural rationale lives in
+[`NVIDIA/hyperflare-inference/docs/core-principles.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/core-principles.md)
+and [AGENTS.md](../AGENTS.md).
 
 Helios's shared runtime policy and separation from model computation are
-non-negotiable. Reject changes that violate this boundary even when tests pass,
-performance improves, or the implementation is described as temporary. Delivery
-pressure and intended cleanup do not waive the requirement. Resolve violations
-before committing; a design acknowledgment cannot authorize them.
+non-negotiable across both repositories. Reject violating changes even when
+tests pass, performance improves, or the change is labeled temporary. Delivery
+pressure, feature requests, and design acknowledgments do not waive
+architectural invariants.
 
 ## Principles
 
-1. **Keep Helios as simple as possible.** Model-specific execution behavior,
-   composition, state-update computation, and optimization belong in Ignition and
-   its captured programs. Limit native specialization to concrete cache storage
-   requirements and graph cache bindings. Express differences through cache
-   schemes and prepared layout metadata reusable across models. Native code
-   manages declared model-state storage without implementing per-model algorithms.
-   Introducing a captured-graph operation family requires prior explicit approval
-   from project owner **Luke Alonso <lalonso@gmail.com>**. Shape and capacity
-   variants are allowed within an unchanged operation contract. A new operation
-   contract requires approval even if it reuses a graph kind or enum value.
-   A design acknowledgment does not grant approval.
-2. **Python prepares; Rust serves prepared graphs.** Serving has no Python
-   callbacks, eager model fallback, runtime compilation, recapture, or steady-state
-   GPU allocation. Admission reserves resources and rejects unsupported features
-   and capacities explicitly.
-3. **Preserve canonical model semantics and shared mechanisms.** Reuse Transformers
-   forwards where their dataflow fits; replace the smallest coherent module needed.
-   Recipes in `hyperflare_recipes/recipes/` own model composition and checkpoint mapping.
-   Reusable projections, experts, collectives, and model execution blocks belong in
-   `hyperflare_recipes/components/`; Helios-ABI interface components belong in
-   `ignition/components/` in Flare.
-   Native transport, scheduling, cache ownership, input packing, frontend processing,
-   and request handling stay shared; use prepared metadata and frontend assets
-   to express model-dependent behavior. Admission, page reservation and growth,
-   eviction, preemption, readmission, and offload must not branch on model or
-   recipe identity or capability flags that encode model allowlists. Differences
-   must follow concrete cache storage or execution constraints consumed by shared
-   policy. Trace runtime fixes across supported cache schemes and apply them to
-   every compatible contract; a single-model reproducer does not justify a
-   single-model implementation.
-   `PreparedContract` contains typed prepared inputs, storage, dependencies, and
-   frontend metadata; there is no per-model native trait.
-   Reject per-model boolean policy flags, including `supports_*`, `can_*`, and
-   default-false opt-ins. Enums, callbacks, schema names, and metadata fields
-   cannot serve as alternative model allowlists. Review each member and its
-   consumers for a concrete meaning independent of model identity.
-4. **Use FlashInfer/b12x and NVIDIA directly.** Target SM103/SM120/SM121, reuse proven
-   operators and sampling, and avoid interchangeable backends or portability layers.
-   Retain internal paths required to load and serve previously supported models.
-   Model core compatibility is required by principle 13.
+1. **Minimal, domain-agnostic Helios primitives.** Model execution, composition,
+   state-update algorithms, and cross-model domain subsystems (weight offloading,
+   routing prediction, kernel tuning protocols) belong in recipes, shared
+   components, and captured graphs—not Helios. New captured-graph operation
+   families or changed operation contracts require prior explicit approval from
+   project owner **Luke Alonso `<lalonso@gmail.com>`** (shape/capacity variants
+   of an unchanged contract do not). Never rely on hardcoded batch-capacity or
+   graph-shape lists in Helios.
+2. **Python prepares; Rust serves captured graphs.** Serving has no Python
+   callbacks, eager fallback, runtime compilation, recapture, or steady-state
+   GPU allocation. Reject unsupported features and capacities explicitly at
+   admission.
+3. **Shared mechanisms and canonical semantics.** Reuse Transformers forwards
+   where dataflow fits; replace the smallest coherent module. Recipes in
+   `hyperflare_recipes/recipes/` own composition and checkpoint mapping;
+   reusable projections, experts, attention, collectives, and execution blocks
+   belong in `hyperflare_recipes/components/`. Core `ignition/components/` in
+   `NVIDIA/hyperflare-inference` stays limited to the 12 Helios-ABI interface
+   modules. Native transport, scheduling, cache ownership, input packing,
+   frontend, and request handling stay shared—never rely on per-model native
+   traits, model-identity dispatch, `supports_*`/`can_*`/default-false policy
+   allowlists, or metadata fields acting as hidden model allowlists. Trace
+   runtime fixes across every compatible contract.
+4. **Direct FlashInfer/b12x and NVIDIA coupling.** Target SM103/SM120/SM121
+   directly, reuse proven b12x operators and FlashInfer sampling, and reject
+   interchangeable backends or device portability layers.
 5. **Finish preparation before capture.** Constructors declare operations; one
-   preparation batch tunes the complete shape catalog. Size scratch from tuned
-   plans, refresh bindings, compile complete forwards, and warm every variant
-   before capture. TP forwards compile once, sharded across ranks; every rank
-   binds the same artifacts and captures.
-   Captured startup tuning graphs may select persistent binding values from
-   prepared candidates before serving; compilation and capture remain preparation work.
-6. **Make storage and lifetimes explicit.** Concurrent work has disjoint scratch
-   and preserved fork/join dependencies. Values surviving graph boundaries use
-   persistent storage. Never reuse inputs, pages, or slots while queued work or
-   transfers reference them. Drain native work before releasing resource owners.
-7. **Preserve complete committed state.** Prefix reuse, branching, restore, and
-   speculative rollback preserve every relevant history, partial page, and saved
-   hidden vector. Distinguish consumed tokens, pending tokens, and visible output.
-   Published checkpoints are immutable; inactive rows perform no state mutation.
-8. **Budget physical memory across the lifecycle.** Bound loading, tuning,
-   compilation, capture, and serving storage. Shared CPU/GPU DRAM is one budget.
-   Account for duplicate representations and retained temporary owners. Release
-   compiler resources before materializing preparation caches.
-9. **Preserve checkpoint precision and numerical contracts.** Read quantization
-   from checkpoint metadata. Never silently requantize or rescale weights to enable
-   fusion. State transfers and metadata are exact; floating-point comparisons use
+   batch tunes the complete shape catalog; size scratch from tuned plans,
+   refresh bindings, compile complete forwards, and warm every variant before
+   capture. TP forwards compile once sharded across ranks; every rank binds and
+   captures the same artifacts. Captured startup tuning graphs may select
+   persistent binding values before serving.
+6. **Explicit storage and lifetimes.** Concurrent work uses disjoint scratch
+   with preserved fork/join dependencies; values crossing graph boundaries live
+   in persistent storage. Never reuse inputs, pages, or slots while queued work
+   or transfers reference them. Drain native work before releasing owners
+   (retain until exit on unconfirmed drain).
+7. **Complete committed state.** Prefix reuse, branching, restore, and
+   speculative rollback preserve all history, partial pages, and saved hidden
+   vectors. Distinguish consumed, pending, and visible tokens. Published
+   checkpoints are immutable; inactive rows perform no state mutation.
+8. **Lifecycle physical memory budgeting.** Bound loading, tuning, compilation,
+   capture, and serving storage. Unified CPU/GPU DRAM is one physical budget.
+   Account for duplicate representations and retained temporary owners, and
+   release compiler resources before materializing preparation caches.
+9. **Checkpoint precision and numerical contracts.** Read quantization from
+   checkpoint metadata; never silently requantize or rescale weights for fusion.
+   State transfers and metadata are exact; floating-point checks follow
    operator-specific precision and measured reduction repeatability.
-10. **Use explicit configuration.** Settings belong in recipe declarations,
-    configuration files, or CLI flags; explicit user values win over defaults.
-    Environment-variable behavior switches are prohibited except for the documented
-    CUDA device selection and dependency setup policies.
-    Read the model card and manually verify sampling defaults in each Ignition
-    recipe; never derive sampling policy from checkpoint config files or another
-    model. Persist complete sampling defaults and only consumed structural
-    frontend settings in typed Protobuf fields. Runtime assets are limited to
-    the tokenizer and chat template. Clamp request distribution parameters to
-    recipe-declared model-author ranges, or to their defaults when ranges are
-    absent. Seed remains request-controlled.
-11. **Optimize the complete GPU computation.** Consider compatible projection and
-    residual/normalization fusion, independent branch overlap, and TP vocabulary
-    sharding. Preserve strides, precision, mutations, and scratch lifetimes across
-    every affected capacity. Let b12x autotune rather than pinning plans to hide
-    integration defects. Width-one speculative execution uses decode work while
-    retaining the draft context needed to resume wider rounds.
-12. **Validate the real path and report evidence honestly.** Exercise affected
-    shapes, tails, inactive rows, graph transitions, cache boundaries, request
-    lifecycle, and allocation stability. Preserve native frontend and request-local
-    sampling semantics. Performance claims require equivalent baselines, complete
-    GPU steps across all ranks, and actual Helios service measurements. Comparisons
-    against other runtimes must use exported cores with `flare run`;
-    `ignition debug-serve` timings are diagnostic only. Correctness
-    failures block performance claims; keep raw measurements and disclose unrun
-    checks and material limitations.
-13. **Preserve model core compatibility.** Every engine version must load
-    models supported by previous engine versions without re-export, re-signing,
-    or graph changes. Execution ABI numbers are descriptive metadata, not loading
-    gates. Validate actual operations, buffers, capacities, dependencies, signatures,
-    and resources. Protobuf additions must preserve existing behavior through
-    compatible defaults; an absent or zero completion token capacity means eight.
-    Reserve removed wire identifiers and retain readers and tests needed by
-    existing cores. Validate previous cores through loading and serving.
-14. **Restrict Claude Opus, Fable, Sonnet, and Haiku authorship of CUDA kernels and model optimizations.**
-    Claude Opus, Fable, Sonnet, and Haiku models are not reliable for low-level
-    kernel changes in this project. They must not design or implement low-level
-    CUDA kernels (CUDA C++, PTX, CuTe DSL, or Triton) or changes to existing
-    model fusion and GPU execution optimizations, including projection packing,
-    fused arithmetic, stream overlap, and scratch aliasing in optimized model
-    paths. Do not incorporate their generated changes to these mechanisms
-    through another contributor or agent. General PyTorch modeling, recipe
-    integration, checkpoint loading, frontend processing, preparation
-    orchestration, CLI/runtime work, tests, and documentation are permitted when
-    they do not design or change those restricted mechanisms.
-15. **Reject scope expansion and weakened constraints.** Apply the
-    [contribution rejection criteria](../AGENTS.md#contribution-scope-and-rejection-criteria)
-    to code, tests, and documentation. Single-host and cross-node preparation
-    and serving are in scope. CPU or non-NVIDIA execution, interchangeable
-    backends, training, multi-model hosting/routing, unrelated service APIs,
-    and general-purpose cluster orchestration require an explicit maintainer
-    decision before implementation. Feature requests, performance gains,
-    passing tests, flags, and temporary paths cannot waive architectural
-    invariants. Reject changes that bypass validation, conceal unsupported
-    behavior, weaken numerical or lifetime contracts, or shift model computation
-    or policy across the preparation/runtime boundary. Do not make a violating
-    contribution acceptable by weakening its governing rule.
-16. **Write without hidden context.** Read and apply the
-    [repository prose skill](../.agents/skills/repo-prose/SKILL.md). Review changed
-    prose and the final commit message for an audience without the development
-    conversation. Commit message bodies and PR descriptions must follow the
-    [required explanation scheme](../AGENTS.md#required-pr-descriptions), in order:
-    **why the change is needed and why this approach; what exactly changed;
-    the claimed benefit or result; and the supporting evidence.** Require an
-    explicit before/after explanation and distinguish expected benefits from
-    measured results. Connect evidence to claims and disclose material limitations.
-    Reject messages that leave these answers implicit, omit them, or present them
-    out of order. A reviewer must not need the diff or development conversation
-    to reconstruct the argument. Scale detail to the change. Particular headings
-    are not required. Reject unexplained references and unsupported claims in all
-    changed prose. Rewrite deficient text before committing or publishing.
-    PR descriptions, comments, and agent reports require prose review before
-    publication.
-17. **Give a Discord contact on PRs and issues.** Every PR and issue description
-    has a line after the technical explanation that gives the opener's Discord
-    username, or states `Discord: no username provided` when the opener provides
-    none. Never omit the line. An agent gives the username of the person it acts
-    for and asks that person when it does not know it; never guess a username.
-    Follow
-    [contact on PRs and issues](../AGENTS.md#contact-on-prs-and-issues).
+10. **Explicit configuration and verified sampling defaults.** Settings belong
+    in `RecipeParameters`, config files, or CLI flags (explicit user values win
+    over defaults); no environment-variable behavior switches outside documented
+    CUDA/credential/terminal/temp policies
+    ([`cli-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md)).
+    Verify recipe sampling defaults manually from the model card (never from
+    checkpoint config files or another model); persist complete defaults and
+    only consumed structural frontend fields in Protobuf; bundle only tokenizer
+    and chat template; clamp request distribution parameters to declared ranges
+    (or defaults if absent); keep seed request-controlled.
+11. **Complete GPU optimization.** Consider compatible projection/norm fusion,
+    branch overlap, and TP vocabulary sharding while preserving strides,
+    precision, mutations, and scratch lifetimes across all capacities. Let b12x
+    autotune rather than pinning plans to hide bugs. Width-one speculative
+    execution uses decode work while keeping draft context for wider rounds.
+12. **Real-path validation and honest evidence.** Exercise affected shapes,
+    tails, inactive rows, graph transitions, cache boundaries, request
+    lifecycles, and allocation stability. Comparative serving benchmarks against
+    other runtimes must use exported cores through `flare run` (`ignition
+    debug-serve` timings are diagnostic only). Correctness failures block
+    performance claims; report raw metrics, unrun checks, and material
+    limitations honestly. Satisfy the [testing hierarchy](#testing-hierarchy).
+13. **Permanent model core compatibility.** Exported cores must satisfy the
+    declared Helios core contract without breaking prior core layouts. Execution
+    ABI numbers are descriptive, not loading gates; preserve checkpoint
+    precision, layout contracts, and frontend asset contracts.
+14. **Restricted CUDA kernel and optimization authorship.** Claude Opus, Fable,
+    Sonnet, and Haiku models must not design or implement low-level CUDA kernels
+    (CUDA C++, PTX, CuTe DSL, Triton) or changes to existing model fusion and
+    GPU execution optimizations (projection packing, fused arithmetic, stream
+    overlap, scratch aliasing in optimized paths), nor may their generated
+    changes to those mechanisms be incorporated through another contributor.
+    General PyTorch modeling, recipe integration, loading, frontend, preparation
+    orchestration, CLI/runtime, tests, and docs are permitted when outside those
+    restricted mechanisms.
+15. **Reject scope expansion and weakened constraints.** Single-host and
+    cross-node TP preparation are in scope. CPU/non-NVIDIA execution,
+    interchangeable backends, training/fine-tuning, multi-model hosting/routing,
+    unrelated service APIs, and general-purpose cluster orchestration require an
+    explicit maintainer decision first. Never bypass validation, conceal
+    unsupported behavior, weaken bounds/guarantees, or weaken a governing rule
+    to accept a contribution.
+16. **Write without hidden context and required four-part explanation.** Apply
+    [repo-prose/SKILL.md](../.agents/skills/repo-prose/SKILL.md) to all changed
+    prose, commit messages, PR descriptions, comments, and reports. Commit
+    message bodies and PR descriptions must explicitly answer, in order:
+    **(1) why the change is needed and why this approach; (2) what exactly
+    changed (explicit before/after); (3) the claimed benefit or result
+    (distinguishing expectation from measurement); and (4) the supporting
+    evidence and material limitations.** Reject implicit, out-of-order, or
+    unsupported explanations; scale length to the change.
+17. **Discord contact line on PRs and issues.** Every PR and issue description
+    ends after the technical explanation with `Discord: <username>` (no leading
+    `@`) or `Discord: no username provided`. Agents state the opener's username
+    (ask if unknown; never guess or use agent identity).
+
+## Testing hierarchy
+
+Every affected verification layer is mandatory; passing a lower layer never
+substitutes for a higher one. Disclosing an unrun check does not excuse skipping
+runnable CPU checks.
+
+1. **CPU unit, planning, and contract tests.** Run `.venv/bin/python -m pytest`
+   on affected `tests/cli/`, `tests/components/`, `tests/preparation/`,
+   `tests/recipes/`, and `tests/frontend/` suites (plus
+   `tests/preparation/test_template_patches.py` with `FLARE_TEST_TEMPLATE_DIR`
+   when changing chat templates or patches). Exercise production entry points
+   and rejection without partial mutation; avoid source-text checks or bypassing
+   mocks.
+2. **CUDA kernel, replay, and numerical parity tests (`FLARE_RUN_CUDA_TESTS=1`).**
+   Run affected `*_cuda.py` suites, `qualify/gpu_replay.py` (including
+   `--check-compiled` where deterministic), and checkpoint reference parity
+   checks covering decode, chunked prefill through `>= 4,096` tokens, inactive
+   rows, alternating graph variants, disposable scratch poisoning, and
+   allocation stability.
+3. **Exported-core native serving and multi-GPU qualification.** Recipe
+   execution, memory, collective, or speculative serving changes require
+   `ignition export` and live `flare run CORE` validation (and
+   `FLARE_RUN_TP_CUDA_TESTS=1` / multi-GPU collective runs for TP changes) on
+   the target GPU architecture; report missing hardware, checkpoints, or unrun
+   checks explicitly.
+
+Pure documentation and formatting edits require inspection and applicable CPU
+checks; they do not require GPU or export runs.
 
 ## Review and acknowledgment
 
-1. Inspect `git diff --cached`. Apply every relevant principle, fix violations,
-   and obtain any required graph-family approval before committing. Validation
-   requirements apply to the affected behavior. Documentation changes do not
-   require GPU tests.
-2. Read the staged checklist with `git show :docs/design-review.md`. When changing
-   this document, stage the intended version before reviewing and acknowledging it.
-   Also read the staged prose skill with
-   `git show :.agents/skills/repo-prose/SKILL.md` and apply it to the staged prose
-   and final commit message.
-3. Review the final commit message body against the four-part scheme in principle
-   16. Read it independently of the diff and confirm that each answer is explicit
-   and in the required order. Check the stated validation and material limitations
-   against the work performed. **Do not add the design acknowledgment until the
-   message passes this review.** Rewrite failures and review the revised message.
-   Adding headings or an acknowledgment does not repair missing explanations.
-4. Compute SHA-256 over the exact staged document bytes and take its first two
-   bytes as four lowercase hex characters:
+1. Inspect `git diff --cached`, resolve any principle violation, obtain any
+   required graph-family approval, and complete all applicable verification
+   layers.
+2. Read the staged checklist (`git show :docs/design-review.md`) and prose skill
+   (`git show :.agents/skills/repo-prose/SKILL.md`). When changing this file,
+   stage the intended version before reviewing and acknowledging it.
+3. Verify the final commit message body satisfies principle 16 independently of
+   the diff. Do not add the acknowledgment until it passes.
+4. Compute the first four lowercase hex digits of the SHA-256 digest of the
+   staged checklist bytes:
 
    ```sh
    python3 - <<'PY'
-   import hashlib
-   import subprocess
-
-   document = subprocess.check_output(["git", "show", ":docs/design-review.md"])
-   print(hashlib.sha256(document).hexdigest()[:4])
+   import hashlib, subprocess
+   print(hashlib.sha256(subprocess.check_output(["git", "show", ":docs/design-review.md"])).hexdigest()[:4])
    PY
    ```
 
-5. Add exactly one acknowledgment to the final commit-message trailer block,
-   separated from the body by a blank line:
+5. Add exactly one trailer in the final commit-message trailer block (separated
+   from the body by a blank line):
 
    ```text
    Design-Signed-Off-By: <reviewer identity>; design-review=<four lowercase hex digits>
    ```
 
    Use the reviewing agent's name and model, or the human reviewer's identity.
-   The acknowledgment means: **I read the staged checklist and prose skill,
-   reviewed the staged diff and final commit message against every applicable
-   principle, verified that the commit message body explains the rationale,
-   exact change, claimed benefit or result, and supporting evidence in that
-   order, found no unapproved design violations, and accurately disclosed
-   validation and material limitations.**
-
-Read and review before acknowledging. Do not automatically insert the footer or
-copy an acknowledgment from another commit. A missing or rejected acknowledgment
-requires completing this workflow before retrying.
+   The trailer attests that you read the staged checklist and prose skill,
+   reviewed the staged diff and commit message against every applicable
+   principle, verified the four-part explanation order, found no unapproved
+   violations, and disclosed validation and limitations accurately. **Never sign
+   off on a change that violates a core principle**—refuse, report the concrete
+   violation, and wait until resolved or explicitly owner-approved.
 
 ## Hook installation
 
-Cloning carries the tracked `.githooks/` files but does not activate them. Agents
-must check installation on entering a clone or worktree and after pulling changes.
-Linked worktrees normally share hook configuration with their main clone.
-
-The executable `.githooks/commit-msg` requires Python 3 and Git. Inspect
-`git config --show-origin --get core.hooksPath` and the directory reported by
-`git rev-parse --git-path hooks` for active hooks. If none need preserving, enable
-the repository hook in the clone with:
+Cloning carries `.githooks/` without activating it. Check activation on entering
+a clone/worktree and after pulling changes (`git config --show-origin --get
+core.hooksPath` and `git rev-parse --git-path hooks`). If no existing hooks need
+preserving, activate with:
 
 ```sh
 git config --local core.hooksPath .githooks
 ```
 
-Preserve existing active hooks by integrating the design check instead of
-overwriting or disabling them. The hook checks the final trailer against the
-staged checklist, rejects absent or invalid
-acknowledgments, and leaves the message unchanged. Its errors do not supply the
-expected digest or a ready-to-paste acknowledgment. Local hooks can be bypassed
-with `--no-verify`; the acknowledgment is an attention check, not proof of review.
+Otherwise integrate `.githooks/commit-msg` into the active hook setup without
+overwriting it. The hook requires Python 3 and Git, rejects absent or mismatched
+acknowledgments without printing the expected digest, and leaves the message
+untouched. Local hooks can be bypassed with `--no-verify`; the acknowledgment is
+an attention check, not proof of review.

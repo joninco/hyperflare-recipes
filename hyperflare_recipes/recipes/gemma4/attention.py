@@ -93,11 +93,11 @@ class PreparedAttention:
         tokens = source.shape[0]
 
         batch = metadata.lengths.numel()
-        width = 1 if mode == "prefill" else tokens // batch
+        width = 1 if mode in ("prefill", "extend") else tokens // batch
         gqa_group = self.heads // self.kv_heads
         q_cap = (
             tokens
-            if self.is_sliding or mode == "prefill"
+            if self.is_sliding or mode in ("prefill", "extend")
             else batch * max(width, (32 // gqa_group) + 1, 2)
         )
 

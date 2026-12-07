@@ -6,9 +6,15 @@
 
 import torch
 
-from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.mixed_batch import (
+    PreparedMixedBatch,
+    combine_mixed_metadata,
+    mixed_sample_rows,
+    mixed_token_capacity,
+)
 from hyperflare_recipes.components.paged_batch import Metadata, PreparedBatch
 from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
 from hyperflare_recipes.components.speculation import (
@@ -17,6 +23,7 @@ from hyperflare_recipes.components.speculation import (
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
 )
+from ignition.components.sampling import PreparedSampling
 from ignition.components.state import gather_rows, save_hidden
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
@@ -440,6 +447,331 @@ class PreparedRound:
         counts = committed.emitted_count
         selected = hidden.view(b, w, self.hidden)[torch.arange(b, device=slots.device), (counts - 1).long().clamp_min(0)]
         save_hidden(selected, self.pool.last_hidden, metadata.state_rows, counts > 0)
+
+    def scratch_tensors(self):
+        return ()
+
+
+class PreparedMixedRound:
+    """Combined single-prompt prefill and speculative Assistant MTP verification round."""
+
+    def __init__(
+        self,
+        owner,
+        batch: int,
+        width: int,
+        prefill: int,
+        name: str,
+        *,
+        prompt_completion,
+        decode_completion,
+    ):
+        if width <= 1:
+            raise ValueError("PreparedMixedRound requires width > 1; use PreparedMixedGeneration for width 1")
+        o, b, w = owner, batch, width
+        self.batch, self.width, self.prefill = b, w, prefill
+        self.collectives, self.session, self.name = o.collectives, o.session, name
+        self.inputs, self.requests, self.pool = o.inputs, o.requests, o.pool
+        self.completion = o.completion
+        self.prompt_completion = prompt_completion
+        self.decode_completion = decode_completion
+        self.frame, self.sequence = o.frame, o.sequence
+        self.rng, self.draft_offset, self.draft_generation = o.rng, o.offset, o.generation
+        self.hidden = o.weights.config.hidden
+        device, blocks = o.pool.backing.device, o.inputs.page_tables.shape[1]
+        tokens = mixed_token_capacity(b, w, prefill)
+        samples = mixed_sample_rows(b, w)
+        self.mixed_batch = PreparedMixedBatch(
+            o.inputs,
+            o.requests,
+            batch=b,
+            width=w,
+            prefill=prefill,
+            blocks=blocks,
+            shard=o.weights.shard,
+            pool=o.pool,
+            build_partitions=False,
+        )
+        self.validation = PreparedAllReduce(
+            self.mixed_batch.validation_input,
+            self.mixed_batch.validation_sum,
+            runtime=o.collectives["runtime"],
+            coordinator=o.collectives["coordinator"],
+            session=o.session,
+            name=name + ".validation",
+        )
+        self.metadata = Metadata.allocate(tokens, b, blocks, device, samples=samples, max_query_tokens=max(prefill, w))
+        scratch = Scratch.allocate(tokens, samples, o.weights.config, shard=o.weights.shard, device=device, examples=o.examples)
+        self.decoder = PreparedDecoder(
+            o.weights,
+            scratch,
+            self.metadata,
+            o.pool,
+            mode="extend",
+            session=o.session,
+            name=name + ".target",
+            workspace=o.workspace,
+            examples=o.examples,
+            **o.collectives,
+        )
+        self.draft = PreparedAssistant(
+            o.weights,
+            o.pool,
+            b,
+            blocks,
+            session=o.session,
+            name=name + ".draft",
+            workspace=o.workspace,
+            examples=o.examples,
+            **o.collectives,
+        )
+
+        def zeros(role, shape, dtype=torch.int64):
+            return declaration_tensor(o.examples, "mixed_round." + role, shape, dtype, device)
+
+        self.candidates = zeros("candidates", (b, w))
+        self.drafts = zeros("drafts", (b, w - 1))
+        self.probabilities = zeros("probabilities", (b, w - 1, o.requests.vocab_size), torch.float32)
+        self.valid = zeros("valid", (b, w - 1), torch.bool)
+        self.seed, self.offset, self.sampled = (zeros(role, (b,)) for role in ("seed", "offset", "sampled"))
+        self.operations = None
+
+    def prepare(self):
+        if self.operations is not None:
+            return
+        b, w = self.batch, self.width
+        device = self.requests.generation.device
+        dummy_slots = torch.full((b,), -1, dtype=torch.int32, device=device)
+        dummy_gens = torch.zeros((b,), dtype=torch.int64, device=device)
+        dummy_live = torch.zeros((1,), dtype=torch.int32, device=device)
+        dummy_limits = torch.zeros((b,), dtype=torch.int32, device=device)
+        dummy_sample = torch.zeros((b,), dtype=torch.int32, device=device)
+        args = (self.requests, dummy_slots, dummy_gens, dummy_live)
+        decode_logits = self.decoder.scratch.logits[: b * w].view(b, w, -1)
+        prompt_logits = self.decoder.scratch.logits[b * w :]
+        target = PreparedSpeculativeDistributions(decode_logits, *args, self.drafts, token_limits=dummy_limits)
+        proposals = tuple(
+            PreparedDraftDistribution(
+                self.draft.logits.view(b, 1, -1),
+                *args,
+                self.drafts,
+                prefix_offset=i,
+                seed=self.seed,
+                offset=self.offset,
+                sampled=self.sampled,
+            )
+            for i in range(w - 1)
+        )
+        target.prepare()
+        for proposal in proposals:
+            proposal.prepare()
+        verify = PreparedStochasticVerification(
+            self.probabilities,
+            self.drafts,
+            target.probabilities,
+            *args,
+            rng=self.rng,
+            draft_valid=self.valid,
+            target_valid=target.valid,
+            token_limits=dummy_limits,
+        )
+        verify.prepare()
+        prepare_sampling_broadcasts(
+            proposals,
+            verify,
+            collectives=self.collectives,
+            session=self.session,
+            name=self.name,
+        )
+        commit = PreparedSpeculativeCommit(
+            self.requests,
+            verify.output,
+            self.candidates,
+            dummy_slots,
+            dummy_gens,
+            dummy_live,
+            self.decode_completion,
+            self.frame,
+            self.sequence,
+            logits=decode_logits,
+            rng=self.rng,
+            token_limits=dummy_limits,
+            draft_context_lag=0,
+        )
+        commit.prepare()
+        prompt_sampler = PreparedSampling(
+            prompt_logits,
+            self.requests,
+            dummy_slots[:1],
+            dummy_gens[:1],
+            dummy_live,
+            self.prompt_completion,
+            self.frame,
+            self.sequence,
+            sample_enabled=dummy_sample[:1],
+        )
+        prompt_sampler.prepare()
+        prepare_sampling_broadcast(
+            prompt_sampler,
+            runtime=self.collectives["vocabulary_runtime"],
+            session=self.session,
+            coordinator=self.collectives["coordinator"],
+            name=self.name + ".prompt.sampling",
+        )
+        self.operations = target, proposals, verify, commit, prompt_sampler
+        self.validation.functional(session=self.session)
+        self.mixed_batch.functional()
+        for operation in (target, *proposals, verify, commit, prompt_sampler):
+            operation.functional(session=self.session, dynamic_inputs=True)
+        self.decoder.release_outputs()
+        self.draft.release_examples()
+        self.metadata = None
+        for name in ("candidates", "drafts", "probabilities", "valid", "seed", "offset", "sampled"):
+            setattr(self, name, None)
+
+    def __call__(self):
+        b, w = self.batch, self.width
+        target, proposals, verify, commit, prompt_sampler = self.operations
+        split, validation = self.mixed_batch.validate()
+        prompt_meta, decode_validated = self.mixed_batch.begin_roles(
+            self.validation(validation),
+            split=split,
+        )
+        d_in = split.decode_inputs
+        d_slots = d_in.row_slot_ids[:b]
+        d_gens = d_in.row_generations[:b]
+        d_live = d_in.live_rows
+        d_limits = d_in.query_lengths[:b]
+        slots = d_slots.long()
+        safe = slots.clamp(0, self.requests.capacity - 1)
+        active = decode_validated.lengths > 0
+        before = self.requests.consumed_tokens[safe]
+        limits = torch.where(active, d_limits, 0)
+        states = d_in.request_state_rows[safe, 0]
+        pages = d_in.page_tables[safe]
+        candidates = torch.zeros((b, w), dtype=torch.int64, device=slots.device)
+        drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
+        probabilities = torch.zeros((b, w - 1, self.requests.vocab_size), dtype=torch.float32, device=slots.device)
+        valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
+        candidates[:, 0].copy_(self.requests.pending_token[safe])
+        base_offset = torch.where(
+            self.draft_generation[safe] == self.requests.generation[safe],
+            self.draft_offset[safe],
+            0,
+        )
+        seed = self.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
+        previous = torch.empty((b, self.hidden), dtype=torch.bfloat16, device=slots.device)
+        gather_rows(self.pool.last_hidden, torch.where(active, states, 0), previous)
+        for i, proposal in enumerate(proposals):
+            tokens = candidates[:, 0] if i == 0 else drafts[:, i - 1]
+            proposing = active & (i < limits - 1)
+            logits, previous = self.draft.step(i, tokens, previous, before, states, pages, d_live, active)
+            scratch = {
+                name: torch.empty(shape, dtype=dtype, device=slots.device)
+                for name, (shape, dtype) in proposal.layout.items()
+            }
+            sampled = torch.empty((b,), dtype=torch.int64, device=slots.device)
+            proposal.run(
+                scratch,
+                logits.view(b, 1, -1),
+                candidates=drafts,
+                seed=seed,
+                offset=base_offset + 4 * i,
+                sampled=sampled,
+                slots=d_slots,
+                generations=d_gens,
+                live_rows=d_live,
+            )
+            drafts[:, i].copy_(sampled)
+            probabilities[:, i].copy_(scratch["probabilities"][:, 0])
+            valid[:, i].copy_(scratch["valid"][:, 0] & proposing)
+        matches = active[None] & (slots[None] == torch.arange(self.requests.capacity, device=slots.device)[:, None])
+        base = torch.where(matches, base_offset[None], 0).sum(1)
+        self.draft_offset.copy_(torch.where(matches.any(1), base + 4 * (w - 1), self.draft_offset))
+        self.draft_generation.copy_(torch.where(matches.any(1), self.requests.generation, self.draft_generation))
+        candidates[:, 1:].copy_(drafts)
+        decode_meta = Metadata.pack(
+            before,
+            limits,
+            states,
+            pages,
+            candidates,
+            d_live,
+            token_capacity=b * w,
+            sample_count=b * w,
+            max_query_tokens=w,
+        )
+        combined, _ = combine_mixed_metadata(
+            prompt_meta,
+            decode_meta,
+            prompt_row=split.prompt_row,
+            tokens=self.mixed_batch.tokens,
+            width=w,
+            live_rows=self.inputs.live_rows,
+            build_partitions=False,
+        )
+        hidden, logits, _, _ = self.decoder(combined)
+        save_hidden(hidden[b * w :], self.pool.last_hidden, prompt_meta.state_rows, prompt_meta.lengths > 0)
+        self.mixed_batch.prompt_batch.finish(prompt_meta, inputs=split.prompt_inputs)
+        prompt_sampler.run(
+            logits[b * w :],
+            slots=split.prompt_inputs.row_slot_ids[:1],
+            generations=split.prompt_inputs.row_generations[:1],
+            live_rows=split.prompt_inputs.live_rows,
+            sample_enabled=split.prompt_inputs.sample_enabled[:1],
+        )
+        decode_logits = logits[: b * w].view(b, w, -1)
+        target_scratch = {
+            name: torch.empty(shape, dtype=dtype, device=slots.device)
+            for name, (shape, dtype) in target.layout.items()
+        }
+        target.run(
+            target_scratch,
+            decode_logits,
+            candidates=drafts,
+            slots=d_slots,
+            generations=d_gens,
+            live_rows=d_live,
+            token_limits=d_limits,
+        )
+        verify_scratch = {
+            name: torch.empty(shape, dtype=dtype, device=slots.device)
+            for name, (shape, dtype) in verify.layout.items()
+        }
+        acceptance = verify.run(
+            verify_scratch,
+            probabilities,
+            target_scratch["probabilities"],
+            target_scratch["valid"],
+            disjoint=True,
+            drafts=drafts,
+            draft_valid=valid,
+            slots=d_slots,
+            generations=d_gens,
+            live_rows=d_live,
+            token_limits=d_limits,
+        )
+        committed = commit(
+            decode_logits,
+            acceptance=acceptance,
+            inputs=candidates,
+            slots=d_slots,
+            generations=d_gens,
+            live_rows=d_live,
+            token_limits=d_limits,
+        )
+        counts = committed.emitted_count
+        selected = hidden[: b * w].view(b, w, self.hidden)[
+            torch.arange(b, device=slots.device),
+            (counts - 1).long().clamp_min(0),
+        ]
+        save_hidden(selected, self.pool.last_hidden, decode_meta.state_rows, counts > 0)
+        self.completion.merge(
+            self.prompt_completion,
+            self.decode_completion,
+            split.prompt_inputs.row_slot_ids[0],
+            self.frame,
+        )
 
     def scratch_tensors(self):
         return ()

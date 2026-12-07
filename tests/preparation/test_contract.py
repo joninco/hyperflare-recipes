@@ -120,7 +120,7 @@ def test_dense_qwen_preserves_device_decode_and_page_storage_in_typed_contract()
     pool = SimpleNamespace(layout=SimpleNamespace(row_bytes=4096),
         pages={name: torch.empty((8, 128 * 4 * 256 * 2), dtype=torch.uint8)
                for name in ("layer3.key", "layer3.value")})
-    signatures = {kind: GraphSignature(kind, 4, 128 if kind == "prefill" else 1, tuple(buffers))
+    signatures = {kind: GraphSignature(kind, 1 if kind == "prefill" else 4, 128 if kind == "prefill" else 1, tuple(buffers))
                   for kind in ("prefill", "decode")}
     value = ParseDict(prepare(signatures, buffers, pool, vocabulary=248320), p.ModelContract())
     assert value.cache.page_tokens == 128 and value.vision.max_images == 0

@@ -38,6 +38,30 @@ class NativeDenseActivationsParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class PackedPrefillParameters(ParameterGroup):
+    """Multi-request text-only packed ``terminal_prefill`` graph catalog control."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--packed-prefill",
+        boolean_optional=True,
+        manifest_key="packed_prefill",
+        dict_key="packed_prefill",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
+             " short and prefix-warmed prompt bursts",
+        status_label=lambda v: "packed prefill" if v else None,
+    )
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise TypeError("packed_prefill must be a boolean")
+
+
+@dataclass(frozen=True)
 class StreamOverlapParameters(ParameterGroup):
     """Auxiliary-stream concurrency for recipes that overlap independent branches."""
 
@@ -578,7 +602,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
     default_max_concurrency: int = 4
-    default_draft_tokens: int = 3
+    default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
 
     @property
@@ -672,7 +696,9 @@ class TieredMoeOffloadParameters(ParameterGroup):
         from dataclasses import replace
         import hashlib
         from pathlib import Path
+        from ignition.parameters import UnifiedExportVariant
 
+        lcm_shards = getattr(context, "lcm_shards", None)
         if self.extents_dir is not None:
             extents_dir = self.extents_dir
         elif staging_dir is not None:
@@ -686,9 +712,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
                 ).hexdigest()[:16]
                 parts.append(key)
-            if context.world_size is not None:
+            if lcm_shards is not None:
+                parts.append(f"lcm{lcm_shards}")
+            elif context.world_size is not None:
                 parts.append(f"tp{context.world_size}")
             extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+        optional_resident = lcm_shards is not None
         resident = replace(
             self,
             enabled=False,
@@ -704,27 +733,29 @@ class TieredMoeOffloadParameters(ParameterGroup):
             extents_dir=extents_dir,
         )
         return (
-            (
-                "resident",
-                resident,
-                (
+            UnifiedExportVariant(
+                label="resident",
+                group=resident,
+                strip_flags=(
                     "--enable-offload",
                     "--offload-only",
                     "--offload-predictor",
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
                 ),
-                ("--offload-extents-dir", extents_dir),
+                extra_args=("--offload-extents-dir", extents_dir),
+                optional_on_capacity_error=optional_resident,
             ),
-            (
-                "offload",
-                offload,
-                (
+            UnifiedExportVariant(
+                label="offload",
+                group=offload,
+                strip_flags=(
                     "--enable-offload",
                     "--offload-only",
                     "--offload-extents-dir",
                 ),
-                ("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                extra_args=("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                optional_on_capacity_error=False,
             ),
         )
 

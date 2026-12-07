@@ -2,7 +2,7 @@
 
 # Hyperflare Recipes
 
-Official model recipes, reusable PyTorch and b12x model components, and
+Official model recipes, reusable PyTorch and b12x/Triton model components, and
 qualification drivers for preparing runtime cores served by
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 
@@ -18,8 +18,8 @@ qualification drivers for preparing runtime cores served by
   layout, state, or execution control.
 - **Share reusable execution mechanisms without a rigid framework.** Keep
   model-specific composition in `hyperflare_recipes/recipes/` and reusable
-  projections, MoE, attention, MLA, GDN, Mamba, head exchange, and speculation
-  blocks in `hyperflare_recipes/components/`.
+  projections, MoE, attention, MLA, GDN, Mamba, head exchange, offload, and
+  speculation blocks in `hyperflare_recipes/components/`.
 - **Keep core Flare small and recipe-free.** Core `ignition` in
   `NVIDIA/hyperflare-inference` owns preparation orchestration, planning,
   export, and the 12 Helios-ABI component interfaces; Helios owns scheduling,
@@ -27,25 +27,25 @@ qualification drivers for preparing runtime cores served by
 
 ## Repository layout
 
-- `hyperflare_recipes/recipes/` — official model recipes (`deepseek4`,
-  `deepseek41`, `gemma4`, `glm53`, `inkling2` including `inkling2_mini`,
-  `kimi3`, `kimi31`, `mimo_v2`, `minimax_m3`, `muse_spark`, `nemotron_h`,
-  `qwen38`, `qwen38_dense`, `step5`).
-- `hyperflare_recipes/components/` — reusable b12x and Triton model building
-  blocks.
-- `hyperflare_recipes/fixtures/` — operator-tuning benchmark fixtures.
-- `hyperflare_recipes/reference/` — numerical reference implementations.
-- `hyperflare_recipes/cli.py` — `ignition` CLI entrypoint wrapping
+- `hyperflare_recipes/recipes/` — 18 official model recipes (`deepseek4`,
+  `deepseek41`, `ergo`, `gemma4`, `glm53`, `inkling2` including `inkling2_mini`,
+  `inkling2_parallax`, `kimi3`, `kimi31`, `mimo_v2`, `minimax_m3`, `muse_spark`,
+  `nemotron_h`, `qwen38` including `qwen4_35b`, `qwen38_dense`, `step5`).
+- `hyperflare_recipes/components/` — reusable b12x, Triton, and CUDA model
+  building blocks.
+- `hyperflare_recipes/parameters.py`, `hyperflare_recipes/cli.py` — shared
+  recipe parameter groups and the `ignition` CLI entrypoint wrapping
   `ignition.cli.main(...)` from `NVIDIA/hyperflare-inference`.
+- `hyperflare_recipes/fixtures/`, `hyperflare_recipes/reference/` —
+  operator-tuning benchmark fixtures and numerical reference implementations.
 - `qualify/`, `tests/`, `scripts/`, `tools/` — model qualification drivers,
   benchmarks, and recipe test suites.
-- `docs/` — [model preparation and serving](docs/model-preparation.md),
-  [model development](docs/model-development.md),
-  [preparation development](docs/preparation-development.md),
-  [GPU performance work](docs/performance-work.md),
-  [direct execution](docs/direct-execution.md),
-  [compressed scale layout](docs/tp-checkpoint-layout.md), and
-  [commit design review](docs/design-review.md).
+- `docs/` — [model preparation and catalog](docs/model-preparation.md),
+  per-family notes in `docs/models/`,
+  [recipe development](docs/model-development.md), and
+  [commit design review](docs/design-review.md). Shared engine, CLI, runtime,
+  and performance documentation lives in
+  [`NVIDIA/hyperflare-inference/docs/`](https://github.com/NVIDIA/hyperflare-inference/tree/main/docs).
 
 ## Usage
 
@@ -65,10 +65,10 @@ flare run CORE
 ```
 
 All core preparation and publishing subcommands (`export`, `debug-serve`,
-`bench`, `join`, `keygen`, `key-password`, `sign`, `edit`, `combine`,
-`convert`) are provided by `ignition.cli` and inherited automatically. See
-[model preparation and serving](docs/model-preparation.md) for hardware setup
-and per-model commands.
+`bench`, `join`, `convert`, `edit`, `keygen`, `key-password`, `sign`,
+`relocate-weights`) are provided by `ignition.cli` and inherited automatically.
+See [model preparation and catalog](docs/model-preparation.md) for environment
+setup and the official recipe table.
 
 ## Building an independent recipe repository
 
@@ -105,4 +105,4 @@ The DeepSeek recipe assets retain their
 chat templates are fetched with the model checkpoints and annotated locally
 using bundled insertion patches. Gemma uses pinned Google sources, and Kimi K3 /
 K3.1 segmented renderers are included as project code. See
-[sampling and frontend metadata](docs/model-development.md#sampling-and-frontend-metadata).
+[sampling and frontend assets](docs/model-development.md#sampling-and-frontend-assets).

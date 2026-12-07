@@ -1112,6 +1112,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         geometry: object = None
         draft_checkpoint: object = None
         sm103: object = None
+        lcm_shards: object = None
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None):
         assert mode == "learned"
@@ -1453,42 +1454,48 @@ def test_offload_defaults_clamp_concurrency_and_speculation_when_omitted(tmp_pat
     from ignition.cli import parse_args, preparation
     from hyperflare_recipes.recipes import recipes, resolve
 
-    model = resolve("qwen3.8-flash")
-    # 1. --offload-only with omitted flags clamps to c=4, D=3, cap=8, graph_budget=None.
-    args_only = parse_args(["export", "qwen3.8-flash", "--enable-offload", "--offload-only"], recipes=recipes())
+    model = resolve("deepseek-v4.1-flash")
+    # 1. --offload-only with omitted flags clamps to c=4, D=5 (down from 7), cap=8, graph_budget=None.
+    args_only = parse_args(["export", "deepseek-v4.1-flash", "--enable-offload", "--offload-only"], recipes=recipes())
     resolved_only = preparation.resolve_parameters(model, args_only, None)
     assert resolved_only.max_concurrency == 4
-    assert resolved_only.speculation.draft_tokens == 3
+    assert resolved_only.speculation.draft_tokens == 5
     assert resolved_only.speculation.token_capacity == 8
     assert resolved_only.speculation.graph_budget is None
 
     # 2. Explicit flags win over offload defaults.
     args_explicit = parse_args(
-        ["export", "qwen3.8-flash", "--enable-offload", "--offload-only",
-         "--max-concurrency", "8", "--mtp-draft-tokens", "5", "--speculative-token-capacity", "16"],
+        ["export", "deepseek-v4.1-flash", "--enable-offload", "--offload-only",
+         "--max-concurrency", "8", "--mtp-draft-tokens", "7", "--speculative-token-capacity", "16"],
         recipes=recipes(),
     )
     resolved_explicit = preparation.resolve_parameters(model, args_explicit, None)
     assert resolved_explicit.max_concurrency == 8
-    assert resolved_explicit.speculation.draft_tokens == 5
+    assert resolved_explicit.speculation.draft_tokens == 7
     assert resolved_explicit.speculation.token_capacity == 16
 
-    # 3. Unified --enable-offload keeps full resident defaults (c=32, D=5, cap=128)
-    #    while clamping the offload child deployment (c=4, D=3, cap=8).
-    args_combo = parse_args(["export", "qwen3.8-flash", "--enable-offload"], recipes=recipes())
+    # 3. Unified --enable-offload keeps full resident defaults (c=32, D=7, cap=128)
+    #    while clamping the offload child deployment (c=4, D=5, cap=8).
+    args_combo = parse_args(["export", "deepseek-v4.1-flash", "--enable-offload"], recipes=recipes())
     resolved_combo = preparation.resolve_parameters(model, args_combo, None)
     assert resolved_combo.max_concurrency == 32
-    assert resolved_combo.speculation.draft_tokens == 5
+    assert resolved_combo.speculation.draft_tokens == 7
     assert resolved_combo.speculation.token_capacity == 128
     ctx = ParameterContext(
-        recipe=model.recipe, world_size=1, gpus=(SimpleNamespace(capability=(12, 0)),),
+        recipe=model.recipe, world_size=4, gpus=(SimpleNamespace(capability=(12, 0)),) * 4,
         root=resolved_combo, command="export",
     )
     plan = resolved_combo.unified_export_plan(ctx, kernel_cache=tmp_path / "kernels")
     assert plan is not None
     (_, res_p, _, _), (_, off_p, _, _) = plan
-    assert (res_p.max_concurrency, res_p.speculation.draft_tokens, res_p.speculation.token_capacity) == (32, 5, 128)
-    assert (off_p.max_concurrency, off_p.speculation.draft_tokens, off_p.speculation.token_capacity) == (4, 3, 8)
+    assert (res_p.max_concurrency, res_p.speculation.draft_tokens, res_p.speculation.token_capacity) == (32, 7, 128)
+    assert (off_p.max_concurrency, off_p.speculation.draft_tokens, off_p.speculation.token_capacity) == (4, 5, 8)
+
+    # 4. Qwen-3.8 Flash (resident default D=5) also resolves to c=4, D=5, cap=8 under offload.
+    qwen = resolve("qwen3.8-flash")
+    args_qwen = parse_args(["export", "qwen3.8-flash", "--enable-offload", "--offload-only"], recipes=recipes())
+    resolved_qwen = preparation.resolve_parameters(qwen, args_qwen, None)
+    assert (resolved_qwen.max_concurrency, resolved_qwen.speculation.draft_tokens, resolved_qwen.speculation.token_capacity) == (4, 5, 8)
 
 
 def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(tmp_path, monkeypatch):

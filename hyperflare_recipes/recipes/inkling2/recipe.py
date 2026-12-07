@@ -21,6 +21,7 @@ from hyperflare_recipes.parameters import (
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
+    PackedPrefillParameters,
 )
 
 from .frontend import SAMPLING_DEFAULTS
@@ -66,6 +67,7 @@ class Inkling2Parameters(RecipeParameters):
         inherit_draft_body_methods=("dflash2",),
         inherit_draft_body_scopes=("all", "with-vocabulary-head"),
     )
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     draft_quantization: DraftQuantizationParameters | None = None
     row_shard_prefill: bool = param(
         False,

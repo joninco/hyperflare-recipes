@@ -2430,12 +2430,20 @@ __global__ void issue_prefetch_kernel(
     uint64_t* ram_last_use,
     int32_t* ram_slot_comp,
     uint64_t* ram_slot_cookie,
+    uint8_t* vram_slot_n_cmds,
+    uint8_t* ram_slot_n_cmds,
+    uint8_t* inflight_n_cmds,
+    uint8_t* ram_inflight_n_cmds,
+    uint8_t* ram_slot_format,
+    uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
     const float* __restrict__ logits_in,   // [T, E]
     const int32_t* __restrict__ num_valid_ptr,
     int target_layer, int E, int T_cap, int spec_width,
     int budget_m, int is_nvme_warm, int is_sigmoid, int max_bg_inflight,
     float cal_alpha, float cal_beta, int use_calibrated,
-    int top_k_margin, int pin_horizon
+    int top_k_margin, int pin_horizon,
+    CanonicalAtomConfig atom_cfg
 ) {
     if (blockIdx.x != 0 || threadIdx.x >= 256) return;
 
@@ -2484,9 +2492,11 @@ __global__ void issue_prefetch_kernel(
         ? s_active_inflight
         : (s_active_inflight + s_ring_queued);
     const bool single_tok_excl = (n_tok == 1 && exclusive_ram);
-    const int nvme_cap = (E >= 512)
+    const int disk_cmds = static_cast<int>(canonical_disk_cmds(atom_cfg));
+    const int nvme_cap_exp = (E >= 512)
         ? min(max_bg_inflight, single_tok_excl ? 8 : 20)
         : min(max_bg_inflight, 8);
+    const int nvme_cap = nvme_cap_exp * disk_cmds;
     const int link_cap = (is_nvme_warm || !has_ram_tier)
         ? nvme_cap
         : (single_tok_excl ? min(max_bg_inflight, 8) : max_bg_inflight);
@@ -2653,7 +2663,7 @@ __global__ void issue_prefetch_kernel(
         if (E >= 512 && !large_slab) {
             if (is_nvme_warm) {
                 const float base_p = exclusive_ram ? ((n_tok == 1) ? 0.78f : 0.56f) : 0.30f;
-                const int low_mark = single_tok_excl ? 2 : 4;
+                const int low_mark = (single_tok_excl ? 2 : 4) * disk_cmds;
                 const float cong = fminf(
                     1.0f,
                     fmaxf(0.0f, static_cast<float>(static_cast<int>(total_pending) - low_mark)
@@ -2662,10 +2672,11 @@ __global__ void issue_prefetch_kernel(
                 min_prob = base_p + cong * (hi_p - base_p);
             } else if (!has_ram_tier) {
                 const float base_p = (n_tok == 1) ? 0.68f : 0.62f;
+                const int low_mark = 4 * disk_cmds;
                 const float cong = fminf(
                     1.0f,
-                    fmaxf(0.0f, static_cast<float>(static_cast<int>(total_pending) - 4)
-                                / static_cast<float>(max(1, nvme_cap - 4))));
+                    fmaxf(0.0f, static_cast<float>(static_cast<int>(total_pending) - low_mark)
+                                / static_cast<float>(max(1, nvme_cap - low_mark))));
                 min_prob = base_p + cong * (0.88f - base_p);
             } else {
                 const float base_p = single_tok_excl ? 0.68f : ((n_tok == 1) ? 0.45f : 0.28f);
@@ -2729,6 +2740,7 @@ __global__ void issue_prefetch_kernel(
 
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
+    const uint32_t comp_slots_u32 = static_cast<uint32_t>(s_comp_slots);
     const uint64_t step_clock = static_cast<uint64_t>(dir_meta[7]);
     const uint64_t bypass_pin_h = static_cast<uint64_t>(max(1, pin_horizon - 2));
     const int eff_tok = min(n_tok, 8);
@@ -2742,7 +2754,8 @@ __global__ void issue_prefetch_kernel(
             ? max(4, eff_tok * 2)
             : (has_ram_tier ? (large_slab ? max(6, eff_tok * 2 + 4) : max(6, eff_tok * 3 + 3))
                             : max(3, eff_tok * 2 - 2)));
-    const int headroom = max(0, link_cap - static_cast<int>(total_pending));
+    const int cmd_cost = (is_nvme_warm || !has_ram_tier) ? disk_cmds : 1;
+    const int headroom = max(0, (link_cap - static_cast<int>(total_pending)) / cmd_cost);
     const int cap_m = min(min(min(budget_m, dyn_cap), (E >= 512) ? 48 : 20), headroom);
     if (cap_m <= 0) return;
     // Keep NVMe lookahead strictly on the longer-horizon DISK_TO_HOST warm path when a RAM tier
@@ -2753,23 +2766,32 @@ __global__ void issue_prefetch_kernel(
     for (int e = tid; e < E; e += 256) {
         int idx = target_layer * E + e;
         int32_t r_inf = ram_inflight_slot[idx];
-        if (r_inf >= 0 && ld_comp_u64(comp + ram_inflight_comp[idx], is_dev) >= ram_inflight_cookie[idx]) {
+        if (r_inf >= 0 && slot_group_done(
+                comp, comp_slots_u32, ram_inflight_comp[idx],
+                read_n_cmds(ram_inflight_n_cmds, idx), ram_inflight_cookie[idx], is_dev)) {
             ram_slot[idx] = r_inf;
             ram_owner[r_inf] = e;
             ram_slot_comp[r_inf] = -1;
+            if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[r_inf] = 0;
             ram_inflight_slot[idx] = -1;
+            if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = 0;
         }
         int32_t v_inf = inflight_slot[idx];
-        if (v_inf >= 0 && ld_comp_u64(comp + inflight_comp[idx], is_dev) >= inflight_cookie[idx]) {
+        if (v_inf >= 0 && slot_group_done(
+                comp, comp_slots_u32, inflight_comp[idx],
+                read_n_cmds(inflight_n_cmds, idx), inflight_cookie[idx], is_dev)) {
             if (inflight_is_bypass[idx] == 0) {
                 vram_slot[idx] = v_inf;
                 vram_owner[v_inf] = e;
                 vram_slot_comp[v_inf] = -1;
+                if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[v_inf] = 0;
                 inflight_slot[idx] = -1;
+                if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = 0;
             } else {
                 // Keep completed bypass prefetch resident for target_layer's zero-wait hit;
                 // extend pin horizon if predicted again so the bypass ring will not reclaim it early.
                 vram_slot_comp[v_inf] = -1;
+                if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[v_inf] = 0;
                 if (s_union[e] >= min_prob) {
                     uint64_t want_pin = step_clock + bypass_pin_h;
                     if (vram_pin_step[v_inf] < want_pin) vram_pin_step[v_inf] = want_pin;
@@ -2850,7 +2872,6 @@ __global__ void issue_prefetch_kernel(
     __syncthreads();
 
     const uint64_t ring_cap = s_ring_cap;
-    const uint64_t comp_slots = s_comp_slots;
 
     const bool excl_d2h_mode = exclusive_ram && (s_vcap >= 8) && (bypass_cap >= 64);
     const float promo_thr = (use_calibrated != 0) ? 0.48f : 1.40f;
@@ -2870,10 +2891,13 @@ __global__ void issue_prefetch_kernel(
                     int32_t cs = vram_slot_comp[s];
                     bool busy = false;
                     if (cs >= 0) {
-                        if (ld_comp_u64(comp + cs, is_dev) < vram_slot_cookie[s]) {
+                        if (!slot_group_done(
+                                comp, comp_slots_u32, cs,
+                                read_n_cmds(vram_slot_n_cmds, s), vram_slot_cookie[s], is_dev)) {
                             busy = true;
                         } else {
                             vram_slot_comp[s] = -1;
+                            if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[s] = 0;
                         }
                     }
                     if (!busy) {
@@ -2889,10 +2913,13 @@ __global__ void issue_prefetch_kernel(
                 int32_t cs = ram_slot_comp[s];
                 bool busy = false;
                 if (cs >= 0) {
-                    if (ld_comp_u64(comp + cs, is_dev) < ram_slot_cookie[s]) {
+                    if (!slot_group_done(
+                            comp, comp_slots_u32, cs,
+                            read_n_cmds(ram_slot_n_cmds, s), ram_slot_cookie[s], is_dev)) {
                         busy = true;
                     } else {
                         ram_slot_comp[s] = -1;
+                        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[s] = 0;
                     }
                 }
                 if (!busy) {
@@ -2939,94 +2966,106 @@ __global__ void issue_prefetch_kernel(
             }
 
             if (tid == 0) {
+                const uint64_t need_direct = ((rslot_p >= 0) ? uint64_t{1} : static_cast<uint64_t>(disk_cmds)) + 1ULL;
                 const bool do_direct = want_promo && (free_vi >= 0) && (free_vv == 0ULL)
                     && (vic_vi >= 0) && (cold_ri >= 0) && (vram_owner[s_vbase + vic_vi] >= 0)
-                    && ring_ensure_space(hdr, ring_cap, s_tail, s_cached_head, 2, false);
+                    && ring_ensure_space(hdr, ring_cap, s_tail, s_cached_head, need_direct, false);
                 if (do_direct) {
                     int32_t dst = static_cast<int32_t>(s_vbase + free_vi);
-                    s_slot_scores[free_vi] = UINT64_MAX;
                     uint32_t cslot = 0;
                     uint64_t cookie = 0;
-                    next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_PREFETCH);
-
-                    TransferCommand cmd{};
-                    cmd.priority = PRIO_PREFETCH;
-                    cmd.extent_id = static_cast<uint32_t>(idx);
-                    cmd.completion_slot = cslot;
-                    cmd.device_offset = static_cast<uint64_t>(dst) * static_cast<uint64_t>(slab_bytes);
-                    cmd.nbytes = static_cast<uint64_t>(slab_bytes);
-                    cmd.epoch = epoch;
-                    cmd.signal_value = cookie;
+                    uint8_t n_cmds = 1;
+                    bool staged = false;
                     if (rslot_p >= 0) {
-                        cmd.opcode = OPCODE_HOST_TO_DEV;
-                        cmd.host_offset = static_cast<uint64_t>(rslot_p) * static_cast<uint64_t>(slab_bytes);
-                        ram_slot[idx] = -1;
-                        ram_owner[rslot_p] = -1;
-                        ram_last_use[rslot_p] = 0;
-                        ram_slot_comp[rslot_p] = static_cast<int32_t>(cslot);
-                        ram_slot_cookie[rslot_p] = cookie;
+                        staged = submit_expert_host_to_dev(
+                            hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                            s_tail, s_cached_head, dir_meta, atom_cfg,
+                            idx, rslot_p, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
+                            ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
                     } else {
-                        cmd.opcode = OPCODE_DISK_TO_DEV;
-                        cmd.host_offset = BOUNCE_HOST_OFFSET;
+                        staged = submit_expert_disk_to_dev(
+                            hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                            s_tail, s_cached_head, dir_meta, atom_cfg,
+                            idx, dst, -1, slab_bytes, PRIO_PREFETCH, epoch, false,
+                            vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
                     }
-                    stage_cmd(hdr, ring_cap, s_tail, s_cached_head, cmd, false);
+                    if (!staged) {
+                        s_stop = 1;
+                    } else {
+                        s_slot_scores[free_vi] = UINT64_MAX;
+                        if (rslot_p >= 0) {
+                            ram_slot[idx] = -1;
+                            ram_owner[rslot_p] = -1;
+                            ram_last_use[rslot_p] = 0;
+                            ram_slot_comp[rslot_p] = static_cast<int32_t>(cslot);
+                            ram_slot_cookie[rslot_p] = cookie;
+                            if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rslot_p] = n_cmds;
+                        }
 
-                    admit_score[idx] = ADMIT_THRESHOLD;
-                    vram_owner[dst] = best_e;
-                    vram_pin_step[dst] = step_clock + static_cast<uint64_t>(pin_horizon > 0 ? pin_horizon : 5);
-                    vram_last_use[dst] = step_clock;
-                    vram_slot_comp[dst] = static_cast<int32_t>(cslot);
-                    vram_slot_cookie[dst] = cookie;
-                    inflight_slot[idx] = dst;
-                    inflight_is_bypass[idx] = 0;
-                    inflight_comp[idx] = static_cast<int32_t>(cslot);
-                    inflight_cookie[idx] = cookie;
+                        admit_score[idx] = ADMIT_THRESHOLD;
+                        vram_owner[dst] = best_e;
+                        vram_pin_step[dst] = step_clock + static_cast<uint64_t>(pin_horizon > 0 ? pin_horizon : 5);
+                        vram_last_use[dst] = step_clock;
+                        vram_slot_comp[dst] = static_cast<int32_t>(cslot);
+                        vram_slot_cookie[dst] = cookie;
+                        if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[dst] = n_cmds;
+                        inflight_slot[idx] = dst;
+                        inflight_is_bypass[idx] = 0;
+                        inflight_comp[idx] = static_cast<int32_t>(cslot);
+                        inflight_cookie[idx] = cookie;
+                        if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = n_cmds;
 
-                    if (vic_vi >= 0 && cold_ri >= 0) {
-                        int32_t vic_vram = static_cast<int32_t>(s_vbase + vic_vi);
-                        int32_t dst_ram = static_cast<int32_t>(s_rbase + cold_ri);
-                        int32_t old_e = vram_owner[vic_vram];
-                        if (old_e >= 0) {
-                            s_slot_scores[vic_vi] = UINT64_MAX;
-                            s_rslot_scores[cold_ri] = UINT64_MAX;
-                            uint32_t d2h_cslot = 0;
-                            uint64_t d2h_cookie = 0;
-                            next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, d2h_cslot, d2h_cookie, PRIO_WARM);
+                        if (vic_vi >= 0 && cold_ri >= 0) {
+                            int32_t vic_vram = static_cast<int32_t>(s_vbase + vic_vi);
+                            int32_t dst_ram = static_cast<int32_t>(s_rbase + cold_ri);
+                            int32_t old_e = vram_owner[vic_vram];
+                            if (old_e >= 0) {
+                                int old_idx = target_layer * E + old_e;
+                                uint32_t d2h_cslot = 0;
+                                uint64_t d2h_cookie = 0;
+                                uint8_t d2h_n_cmds = 1;
+                                if (submit_expert_dev_to_host(
+                                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                                        s_tail, s_cached_head, dir_meta, atom_cfg,
+                                        old_idx, vic_vram, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
+                                        vram_slot_needs_unpack, ram_slot_format, d2h_cslot, d2h_cookie, d2h_n_cmds)) {
+                                    s_slot_scores[vic_vi] = UINT64_MAX;
+                                    s_rslot_scores[cold_ri] = UINT64_MAX;
+                                    if (vram_slot[old_idx] == vic_vram) vram_slot[old_idx] = -1;
+                                    if (inflight_slot[old_idx] == vic_vram) {
+                                        inflight_slot[old_idx] = -1;
+                                        inflight_is_bypass[old_idx] = 0;
+                                        if (inflight_n_cmds != nullptr) inflight_n_cmds[old_idx] = 0;
+                                    }
+                                    admit_score[old_idx] = 0;
+                                    vram_owner[vic_vram] = -1;
+                                    vram_last_use[vic_vram] = 0;
+                                    vram_slot_comp[vic_vram] = static_cast<int32_t>(d2h_cslot);
+                                    vram_slot_cookie[vic_vram] = d2h_cookie;
+                                    if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[vic_vram] = d2h_n_cmds;
 
-                            int old_idx = target_layer * E + old_e;
-                            if (vram_slot[old_idx] == vic_vram) vram_slot[old_idx] = -1;
-                            if (inflight_slot[old_idx] == vic_vram) inflight_slot[old_idx] = -1;
-                            admit_score[old_idx] = 0;
-                            vram_owner[vic_vram] = -1;
-                            vram_last_use[vic_vram] = 0;
-                            vram_slot_comp[vic_vram] = static_cast<int32_t>(d2h_cslot);
-                            vram_slot_cookie[vic_vram] = d2h_cookie;
-
-                            int32_t old_re = ram_owner[dst_ram];
-                            if (old_re >= 0) {
-                                int old_ridx = target_layer * E + old_re;
-                                if (ram_slot[old_ridx] == dst_ram) ram_slot[old_ridx] = -1;
-                                if (ram_inflight_slot[old_ridx] == dst_ram) ram_inflight_slot[old_ridx] = -1;
+                                    int32_t old_re = ram_owner[dst_ram];
+                                    if (old_re >= 0) {
+                                        int old_ridx = target_layer * E + old_re;
+                                        if (ram_slot[old_ridx] == dst_ram) ram_slot[old_ridx] = -1;
+                                        if (ram_inflight_slot[old_ridx] == dst_ram) {
+                                            ram_inflight_slot[old_ridx] = -1;
+                                            if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[old_ridx] = 0;
+                                        }
+                                    }
+                                    ram_owner[dst_ram] = old_e;
+                                    ram_last_use[dst_ram] = step_clock;
+                                    ram_slot_comp[dst_ram] = static_cast<int32_t>(d2h_cslot);
+                                    ram_slot_cookie[dst_ram] = d2h_cookie;
+                                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[dst_ram] = d2h_n_cmds;
+                                    ram_inflight_slot[old_idx] = dst_ram;
+                                    ram_inflight_comp[old_idx] = static_cast<int32_t>(d2h_cslot);
+                                    ram_inflight_cookie[old_idx] = d2h_cookie;
+                                    if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[old_idx] = d2h_n_cmds;
+                                } else {
+                                    s_stop = 1;
+                                }
                             }
-                            ram_owner[dst_ram] = old_e;
-                            ram_last_use[dst_ram] = step_clock;
-                            ram_slot_comp[dst_ram] = static_cast<int32_t>(d2h_cslot);
-                            ram_slot_cookie[dst_ram] = d2h_cookie;
-                            ram_inflight_slot[old_idx] = dst_ram;
-                            ram_inflight_comp[old_idx] = static_cast<int32_t>(d2h_cslot);
-                            ram_inflight_cookie[old_idx] = d2h_cookie;
-
-                            TransferCommand d2h_cmd{};
-                            d2h_cmd.opcode = OPCODE_DEV_TO_HOST;
-                            d2h_cmd.priority = PRIO_WARM;
-                            d2h_cmd.extent_id = static_cast<uint32_t>(old_idx);
-                            d2h_cmd.completion_slot = d2h_cslot;
-                            d2h_cmd.host_offset = static_cast<uint64_t>(dst_ram) * static_cast<uint64_t>(slab_bytes);
-                            d2h_cmd.device_offset = static_cast<uint64_t>(vic_vram) * static_cast<uint64_t>(slab_bytes);
-                            d2h_cmd.nbytes = static_cast<uint64_t>(slab_bytes);
-                            d2h_cmd.epoch = epoch;
-                            d2h_cmd.signal_value = d2h_cookie;
-                            stage_cmd(hdr, ring_cap, s_tail, s_cached_head, d2h_cmd, false);
                         }
                     }
                 } else {
@@ -3036,8 +3075,13 @@ __global__ void issue_prefetch_kernel(
                         if (vram_pin_step[cand] >= step_clock) continue;
                         int32_t cs = vram_slot_comp[cand];
                         if (cs >= 0) {
-                            if (ld_comp_u64(comp + cs, is_dev) < vram_slot_cookie[cand]) continue;
+                            if (!slot_group_done(
+                                    comp, comp_slots_u32, cs,
+                                    read_n_cmds(vram_slot_n_cmds, cand), vram_slot_cookie[cand], is_dev)) {
+                                continue;
+                            }
                             vram_slot_comp[cand] = -1;
+                            if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[cand] = 0;
                         }
                         dst = cand;
                         break;
@@ -3047,31 +3091,26 @@ __global__ void issue_prefetch_kernel(
                     } else {
                         uint32_t cslot = 0;
                         uint64_t cookie = 0;
-                        next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_PREFETCH);
-
-                        TransferCommand cmd{};
-                        cmd.priority = PRIO_PREFETCH;
-                        cmd.extent_id = static_cast<uint32_t>(idx);
-                        cmd.completion_slot = cslot;
-                        cmd.device_offset = static_cast<uint64_t>(dst) * static_cast<uint64_t>(slab_bytes);
-                        cmd.nbytes = static_cast<uint64_t>(slab_bytes);
-                        cmd.epoch = epoch;
-                        cmd.signal_value = cookie;
-
+                        uint8_t n_cmds = 1;
                         int32_t new_rslot = -1;
+                        bool staged = false;
                         if (rslot_p >= 0) {
-                            cmd.opcode = OPCODE_HOST_TO_DEV;
-                            cmd.host_offset = static_cast<uint64_t>(rslot_p) * static_cast<uint64_t>(slab_bytes);
+                            staged = submit_expert_host_to_dev(
+                                hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                                s_tail, s_cached_head, dir_meta, atom_cfg,
+                                idx, rslot_p, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
+                                ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
                         } else {
-                            cmd.opcode = OPCODE_DISK_TO_DEV;
                             if (excl_d2h_mode && cold_ri >= 0) {
                                 new_rslot = static_cast<int32_t>(s_rbase + cold_ri);
-                                cmd.host_offset = static_cast<uint64_t>(new_rslot) * static_cast<uint64_t>(slab_bytes);
-                            } else {
-                                cmd.host_offset = BOUNCE_HOST_OFFSET;
                             }
+                            staged = submit_expert_disk_to_dev(
+                                hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                                s_tail, s_cached_head, dir_meta, atom_cfg,
+                                idx, dst, new_rslot, slab_bytes, PRIO_PREFETCH, epoch, false,
+                                vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
                         }
-                        if (!stage_cmd(hdr, ring_cap, s_tail, s_cached_head, cmd, false)) {
+                        if (!staged) {
                             s_stop = 1;
                         } else {
                             int32_t old_idx = vram_owner[dst];
@@ -3079,37 +3118,46 @@ __global__ void issue_prefetch_kernel(
                                 if (inflight_slot[old_idx] == dst && inflight_is_bypass[old_idx] == 1) {
                                     inflight_slot[old_idx] = -1;
                                     inflight_is_bypass[old_idx] = 0;
+                                    if (inflight_n_cmds != nullptr) inflight_n_cmds[old_idx] = 0;
                                 }
                             }
                             if (rslot_p >= 0) {
                                 ram_last_use[rslot_p] = step_clock + 3;
                                 ram_slot_comp[rslot_p] = static_cast<int32_t>(cslot);
                                 ram_slot_cookie[rslot_p] = cookie;
+                                if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rslot_p] = n_cmds;
                             } else if (new_rslot >= 0) {
                                 s_rslot_scores[cold_ri] = UINT64_MAX;
                                 int32_t old_re = ram_owner[new_rslot];
                                 if (old_re >= 0) {
                                     int old_ridx = target_layer * E + old_re;
                                     if (ram_slot[old_ridx] == new_rslot) ram_slot[old_ridx] = -1;
-                                    if (ram_inflight_slot[old_ridx] == new_rslot) ram_inflight_slot[old_ridx] = -1;
+                                    if (ram_inflight_slot[old_ridx] == new_rslot) {
+                                        ram_inflight_slot[old_ridx] = -1;
+                                        if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[old_ridx] = 0;
+                                    }
                                 }
                                 ram_owner[new_rslot] = best_e;
                                 ram_last_use[new_rslot] = step_clock + 5;
                                 ram_slot_comp[new_rslot] = static_cast<int32_t>(cslot);
                                 ram_slot_cookie[new_rslot] = cookie;
+                                if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[new_rslot] = n_cmds;
                                 ram_inflight_slot[idx] = new_rslot;
                                 ram_inflight_comp[idx] = static_cast<int32_t>(cslot);
                                 ram_inflight_cookie[idx] = cookie;
+                                if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = n_cmds;
                             }
                             vram_owner[dst] = idx;
                             vram_pin_step[dst] = step_clock + bypass_pin_h;
                             vram_last_use[dst] = 1;
                             vram_slot_comp[dst] = static_cast<int32_t>(cslot);
                             vram_slot_cookie[dst] = cookie;
+                            if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[dst] = n_cmds;
                             inflight_slot[idx] = dst;
                             inflight_is_bypass[idx] = 1;
                             inflight_comp[idx] = static_cast<int32_t>(cslot);
                             inflight_cookie[idx] = cookie;
+                            if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = n_cmds;
                         }
                     }
                 }
@@ -3133,10 +3181,13 @@ __global__ void issue_prefetch_kernel(
             int32_t cs = ram_slot_comp[s];
             bool busy = false;
             if (cs >= 0) {
-                if (ld_comp_u64(comp + cs, is_dev) < ram_slot_cookie[s]) {
+                if (!slot_group_done(
+                        comp, comp_slots_u32, cs,
+                        read_n_cmds(ram_slot_n_cmds, s), ram_slot_cookie[s], is_dev)) {
                     busy = true;
                 } else {
                     ram_slot_comp[s] = -1;
+                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[s] = 0;
                 }
             }
             if (!busy) {
@@ -3165,19 +3216,12 @@ __global__ void issue_prefetch_kernel(
                 int32_t dst_ram = static_cast<int32_t>(s_rbase + cold_ri);
                 uint32_t cslot = 0;
                 uint64_t cookie = 0;
-                next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_WARM);
-
-                TransferCommand cmd{};
-                cmd.opcode = OPCODE_DISK_TO_HOST;
-                cmd.priority = PRIO_WARM;
-                cmd.extent_id = static_cast<uint32_t>(idx);
-                cmd.completion_slot = cslot;
-                cmd.host_offset = static_cast<uint64_t>(dst_ram) * static_cast<uint64_t>(slab_bytes);
-                cmd.device_offset = 0;
-                cmd.nbytes = static_cast<uint64_t>(slab_bytes);
-                cmd.epoch = epoch;
-                cmd.signal_value = cookie;
-                if (!stage_cmd(hdr, ring_cap, s_tail, s_cached_head, cmd, false)) {
+                uint8_t n_cmds = 1;
+                if (!submit_expert_disk_to_host(
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
+                        idx, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
+                        ram_slot_format, cslot, cookie, n_cmds)) {
                     s_stop = 1;
                 } else {
                     s_rslot_scores[cold_ri] = UINT64_MAX;
@@ -3185,15 +3229,20 @@ __global__ void issue_prefetch_kernel(
                     if (old_re >= 0) {
                         int old_ridx = target_layer * E + old_re;
                         if (ram_slot[old_ridx] == dst_ram) ram_slot[old_ridx] = -1;
-                        if (ram_inflight_slot[old_ridx] == dst_ram) ram_inflight_slot[old_ridx] = -1;
+                        if (ram_inflight_slot[old_ridx] == dst_ram) {
+                            ram_inflight_slot[old_ridx] = -1;
+                            if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[old_ridx] = 0;
+                        }
                     }
                     ram_owner[dst_ram] = best_e;
                     ram_last_use[dst_ram] = step_clock + 7;
                     ram_slot_comp[dst_ram] = static_cast<int32_t>(cslot);
                     ram_slot_cookie[dst_ram] = cookie;
+                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[dst_ram] = n_cmds;
                     ram_inflight_slot[idx] = dst_ram;
                     ram_inflight_comp[idx] = static_cast<int32_t>(cslot);
                     ram_inflight_cookie[idx] = cookie;
+                    if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = n_cmds;
                 }
             }
             __syncthreads();
@@ -3216,10 +3265,13 @@ __global__ void issue_prefetch_kernel(
                 int32_t cs = vram_slot_comp[s];
                 bool busy = false;
                 if (cs >= 0) {
-                    if (ld_comp_u64(comp + cs, is_dev) < vram_slot_cookie[s]) {
+                    if (!slot_group_done(
+                            comp, comp_slots_u32, cs,
+                            read_n_cmds(vram_slot_n_cmds, s), vram_slot_cookie[s], is_dev)) {
                         busy = true;
                     } else {
                         vram_slot_comp[s] = -1;
+                        if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[s] = 0;
                     }
                 }
                 if (!busy) {
@@ -3236,10 +3288,13 @@ __global__ void issue_prefetch_kernel(
             int32_t cs = ram_slot_comp[s];
             bool busy = false;
             if (cs >= 0) {
-                if (ld_comp_u64(comp + cs, is_dev) < ram_slot_cookie[s]) {
+                if (!slot_group_done(
+                        comp, comp_slots_u32, cs,
+                        read_n_cmds(ram_slot_n_cmds, s), ram_slot_cookie[s], is_dev)) {
                     busy = true;
                 } else {
                     ram_slot_comp[s] = -1;
+                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[s] = 0;
                 }
             }
             if (!busy) {
@@ -3273,41 +3328,41 @@ __global__ void issue_prefetch_kernel(
             int32_t dst = static_cast<int32_t>(base + chosen_i);
             uint32_t cslot = 0;
             uint64_t cookie = 0;
-            next_cookie_slot(
-                static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie,
-                is_nvme_warm ? PRIO_WARM : PRIO_PREFETCH);
-
-            TransferCommand cmd{};
-            cmd.extent_id = static_cast<uint32_t>(idx);
-            cmd.completion_slot = cslot;
-            cmd.nbytes = static_cast<uint64_t>(slab_bytes);
-            cmd.epoch = epoch;
-            cmd.signal_value = cookie;
+            uint8_t n_cmds = 1;
 
             if (!is_nvme_warm) {
-                cmd.priority = PRIO_PREFETCH;
-                cmd.device_offset = static_cast<uint64_t>(dst) * static_cast<uint64_t>(slab_bytes);
                 int32_t rslot = ram_slot[idx];
+                bool staged = false;
                 if (rslot >= 0) {
-                    cmd.opcode = OPCODE_HOST_TO_DEV;
-                    cmd.host_offset = static_cast<uint64_t>(rslot) * static_cast<uint64_t>(slab_bytes);
+                    staged = submit_expert_host_to_dev(
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
+                        idx, rslot, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
+                        ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
                 } else {
-                    cmd.opcode = OPCODE_DISK_TO_DEV;
-                    cmd.host_offset = BOUNCE_HOST_OFFSET;
+                    staged = submit_expert_disk_to_dev(
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
+                        idx, dst, -1, slab_bytes, PRIO_PREFETCH, epoch, false,
+                        vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
                 }
-                if (!stage_cmd(hdr, ring_cap, s_tail, s_cached_head, cmd, false)) {
+                if (!staged) {
                     s_stop = 1;
                 } else {
                     int32_t old_e = vram_owner[dst];
                     if (old_e >= 0) {
                         int old_idx = target_layer * E + old_e;
                         if (vram_slot[old_idx] == dst) vram_slot[old_idx] = -1;
-                        if (inflight_slot[old_idx] == dst) inflight_slot[old_idx] = -1;
+                        if (inflight_slot[old_idx] == dst) {
+                            inflight_slot[old_idx] = -1;
+                            if (inflight_n_cmds != nullptr) inflight_n_cmds[old_idx] = 0;
+                        }
                     }
                     if (rslot >= 0) {
                         ram_last_use[rslot] = step_clock + 3;
                         ram_slot_comp[rslot] = static_cast<int32_t>(cslot);
                         ram_slot_cookie[rslot] = cookie;
+                        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rslot] = n_cmds;
                     }
                     // Horizon-pinned cold-LRU: protected across the prefetch horizon (step_clock + 5)
                     // so later picks/layers NEVER cannibalize this prefetch before target_layer runs
@@ -3317,32 +3372,39 @@ __global__ void issue_prefetch_kernel(
                     vram_last_use[dst] = 1;
                     vram_slot_comp[dst] = static_cast<int32_t>(cslot);
                     vram_slot_cookie[dst] = cookie;
+                    if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[dst] = n_cmds;
                     inflight_slot[idx] = dst;
                     inflight_is_bypass[idx] = 0;
                     inflight_comp[idx] = static_cast<int32_t>(cslot);
                     inflight_cookie[idx] = cookie;
+                    if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = n_cmds;
                 }
             } else {
-                cmd.opcode = OPCODE_DISK_TO_HOST;
-                cmd.priority = PRIO_WARM;
-                cmd.host_offset = static_cast<uint64_t>(dst) * static_cast<uint64_t>(slab_bytes);
-                cmd.device_offset = 0;
-                if (!stage_cmd(hdr, ring_cap, s_tail, s_cached_head, cmd, false)) {
+                if (!submit_expert_disk_to_host(
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
+                        idx, dst, slab_bytes, PRIO_WARM, epoch, false,
+                        ram_slot_format, cslot, cookie, n_cmds)) {
                     s_stop = 1;
                 } else {
                     int32_t old_e = ram_owner[dst];
                     if (old_e >= 0) {
                         int old_idx = target_layer * E + old_e;
                         if (ram_slot[old_idx] == dst) ram_slot[old_idx] = -1;
-                        if (ram_inflight_slot[old_idx] == dst) ram_inflight_slot[old_idx] = -1;
+                        if (ram_inflight_slot[old_idx] == dst) {
+                            ram_inflight_slot[old_idx] = -1;
+                            if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[old_idx] = 0;
+                        }
                     }
                     ram_owner[dst] = best_e;
                     ram_last_use[dst] = step_clock + 7;
                     ram_slot_comp[dst] = static_cast<int32_t>(cslot);
                     ram_slot_cookie[dst] = cookie;
+                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[dst] = n_cmds;
                     ram_inflight_slot[idx] = dst;
                     ram_inflight_comp[idx] = static_cast<int32_t>(cslot);
                     ram_inflight_cookie[idx] = cookie;
+                    if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = n_cmds;
                 }
             }
         }
@@ -3403,8 +3465,26 @@ void tiered_moe_direct_prefetch(
     int tl_dma, int m_dma,
     c10::optional<torch::Tensor> w_router_nvme, c10::optional<torch::Tensor> bias_nvme,
     int tl_nvme, int m_nvme,
-    int spec_width, int is_sigmoid, int max_bg_inflight
+    int spec_width, int is_sigmoid, int max_bg_inflight,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_format,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack,
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_direct_prefetch");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_direct_prefetch");
+    uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* rinf_ncmds_ptr = ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_fmt_ptr = ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr;
+    uint8_t* v_unpk_ptr = vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr;
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = static_cast<int>(h_in.size(0));
     int H = static_cast<int>(h_in.size(1));
@@ -3472,9 +3552,10 @@ void tiered_moe_direct_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
-            0.0f, 0.0f, 0, 0, 5);
+            0.0f, 0.0f, 0, 0, 5, atom_cfg);
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
@@ -3490,9 +3571,10 @@ void tiered_moe_direct_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_nvme_ptr, nv_ptr,
             tl_nvme, E, tok_grid, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
-            0.0f, 0.0f, 0, 0, 7);
+            0.0f, 0.0f, 0, 0, 7, atom_cfg);
     }
 }
 
@@ -3525,8 +3607,26 @@ void tiered_moe_predict_shadow_recur_and_issue(
     double inv_h_scale, double gamma_dma, double gamma_nvme,
     double cal_alpha_dma, double cal_beta_dma,
     double cal_alpha_nvme, double cal_beta_nvme,
-    int use_calibrated, int top_k_margin
+    int use_calibrated, int top_k_margin,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_format,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack,
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_predict_shadow_recur_and_issue");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_predict_shadow_recur_and_issue");
+    uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* rinf_ncmds_ptr = ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_fmt_ptr = ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr;
+    uint8_t* v_unpk_ptr = vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr;
     auto stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(shared_w.size() == 44, "shadow_recur expects 44 shared tensors, got ", shared_w.size());
     const bool pred_i8 = (shared_w[0].scalar_type() == at::kChar);
@@ -3923,10 +4023,11 @@ void tiered_moe_predict_shadow_recur_and_issue(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha_dma), static_cast<float>(cal_beta_dma), use_calibrated,
-            top_k_margin, dma_pin);
+            top_k_margin, dma_pin, atom_cfg);
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
@@ -3942,10 +4043,11 @@ void tiered_moe_predict_shadow_recur_and_issue(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_nvme_ptr, nv_ptr,
             tl_nvme, E, tok_grid, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha_nvme), static_cast<float>(cal_beta_nvme), use_calibrated,
-            top_k_margin, 7);
+            top_k_margin, 7, atom_cfg);
     }
 }
 
@@ -3965,8 +4067,26 @@ void tiered_moe_embed_prefetch(
     torch::Tensor fc1_w, torch::Tensor fc1_b, torch::Tensor fc2_w, torch::Tensor fc2_b,
     torch::Tensor w_router_tgt, c10::optional<torch::Tensor> bias_tgt,
     int target_layer, int m_dma, int m_nvme, int spec_width, int is_sigmoid, int max_bg_inflight,
-    double gamma_e, double cal_alpha, double cal_beta, int use_calibrated, int top_k_margin
+    double gamma_e, double cal_alpha, double cal_beta, int use_calibrated, int top_k_margin,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_format,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack,
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_embed_prefetch");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_embed_prefetch");
+    uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* rinf_ncmds_ptr = ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_fmt_ptr = ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr;
+    uint8_t* v_unpk_ptr = vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr;
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = std::min(static_cast<int>(emb_in.size(0)), 8);
     int H = static_cast<int>(emb_in.size(1));
@@ -4039,9 +4159,11 @@ void tiered_moe_embed_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             logits_scratch.data_ptr<float>(), nv_ptr,
             target_layer, E, T_cap, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
-            static_cast<float>(cal_alpha), static_cast<float>(cal_beta), use_calibrated, top_k_margin, target_layer + 3);
+            static_cast<float>(cal_alpha), static_cast<float>(cal_beta), use_calibrated, top_k_margin, target_layer + 3,
+            atom_cfg);
     }
     if (m_nvme > 0) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(
@@ -4057,9 +4179,11 @@ void tiered_moe_embed_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             logits_scratch.data_ptr<float>(), nv_ptr,
             target_layer, E, T_cap, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
-            static_cast<float>(cal_alpha), static_cast<float>(cal_beta), use_calibrated, top_k_margin, 7);
+            static_cast<float>(cal_alpha), static_cast<float>(cal_beta), use_calibrated, top_k_margin, 7,
+            atom_cfg);
     }
 }
 
