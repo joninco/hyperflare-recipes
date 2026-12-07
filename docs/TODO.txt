@@ -449,3 +449,15 @@
     `test_inkling2_mini.py`, `test_preparation_state_backing_cuda.py`). Close
     when exported-core `flare run` serving and every listed target pass
     numerical parity and capture checks.
+
+[ ] Qualify Inkling 2 Small TP4 (4x GB10) and Inkling 2 Mini TP1 (1x GB10)
+    exported cores prepared with `--online-mxfp8` (both `all` and
+    `with-vocabulary-head` scopes), `--draft-body-quantization mxfp8`,
+    `--markov-head-quantization fp8`, `--expert-scale-compression csf`, and
+    `--row-shard-prefill`. Measure matched before/after `flare run` throughput,
+    mean accepted tokens per round, logit and greedy agreement against the
+    unquantized baseline cores, and multi-length prefill sweeps beyond 8,707
+    tokens; reconcile `scale_compressed_device_bytes["csf"]` in
+    `hyperflare_recipes/recipes/inkling2/recipe.py` against the measured TP4
+    resident delta once recorded. Close when matched baselines and accuracy
+    results are documented in `docs/model-preparation.md`.

@@ -1658,6 +1658,20 @@ preparation after the multi-host changes or at 32 concurrent requests,
 effort-zero tests on Sparks, `--roce-ring`, `--roce-chain`, and a numerical
 comparison of BF16 cross-host reductions against single-host FP32 output.
 
+Optional SM120/SM121 preparation flags on Inkling 2 Small include
+`--expert-scale-compression csf` (conservative TP4 planning estimate of
+329,000,000,000 bytes, ~3.58 GiB per rank below uncompressed device bytes,
+using two shared per-rank scale scratch buffers), `--online-mxfp8` with
+`--online-mxfp8-scope all` or `with-vocabulary-head`,
+`--draft-head-quantization` (`nvfp4` or `mxfp8`),
+`--draft-body-quantization mxfp8`,
+`--markov-head-quantization` (`nvfp4`, `mxfp8`, or `fp8`), and
+`--row-shard-prefill` (multi-host TP4 RoCE prefill chunks of at least 2048
+tokens). These flags are implemented and tested through unit and SM120 CUDA
+parity checks; matched before/after service throughput baselines and
+checkpoint-level logit and greedy accuracy qualification on exported cores are
+not yet complete (tracked in `docs/TODO.txt`).
+
 ## Inkling 2 Mini
 
 The `inkling-2-mini` alias selects
@@ -1691,9 +1705,15 @@ The vision encoder retains its BF16 weights and projects merged patches to
 Mini's 2304-channel text width. DSpark retains the three-layer BF16 sidecar by
 default, mixes target taps at unfolded visits 5, 23, 41, and the final
 normalized output, and proposes up to seven tokens. Optional
-`--draft-head-quantization` (`nvfp4` or `mxfp8`) and
-`--markov-head-quantization` (`nvfp4`) quantize the DSpark proposal heads
-during preparation while leaving target weights unchanged. Draft KV and
+`--draft-head-quantization` (`nvfp4` or `mxfp8`),
+`--draft-body-quantization mxfp8`, and
+`--markov-head-quantization` (`nvfp4`, `mxfp8`, or `fp8`) quantize the DSpark
+draft weights and proposal heads during preparation while leaving target
+weights unchanged; `--online-mxfp8` (`--online-mxfp8-scope all` or
+`with-vocabulary-head`) also converts eligible BF16 dense projections to MXFP8
+on load. Matched before/after throughput baselines and checkpoint accuracy
+qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
+`--markov-head-quantization fp8` are pending (tracked in `docs/TODO.txt`). Draft KV and
 recurrent context are part of the shared continuation contract. Mixed exports
 include both speculative and plain graphs, selected at load with
 `--mtp-draft-tokens 7` or `--mtp-draft-tokens 0`.

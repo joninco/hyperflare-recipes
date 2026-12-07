@@ -122,14 +122,18 @@ class RowShards:
         return torch.cat((extended[self.rows:], extended.index_select(0, shard.tail_rows)))
 
     def place_edges(self, extended, exchanged, shard):
-        """Write the predecessor's rows before this rank's rows; return each request's last rows."""
+        """Write the predecessor's rows before this rank's rows; return each request's last rows.
+
+        Rank zero selects its own index (`predecessor == 0`) so the traced graph stays identical
+        across ranks; its leading `halo` rows are never read because `positions[:halo] == -1`.
+        """
         columns = extended.shape[1]
         exchanged = exchanged.view(-1, self.world, columns)
         extended[:self.halo] = exchanged[:self.halo].index_select(1, self.predecessor).squeeze(1)
         return exchanged[self.halo:].reshape(-1, columns).index_select(0, shard.tail_select)
 
 
-def row_sharding_fits(runtime, partial, *, halo, minimum_rows):
+def row_sharding_fits(runtime, partial, *, halo, minimum_rows, requests=None, top_k=None):
     """True when every rank can shard `partial`'s rows through `runtime` (rank-uniform)."""
     if runtime is None or not _roce(runtime):
         return False
@@ -137,8 +141,24 @@ def row_sharding_fits(runtime, partial, *, halo, minimum_rows):
     if rows < minimum_rows or rows % world != 0 or rows // world < halo:
         return False
     shard_view = partial[:rows // world]
-    return (PreparedReduceScatter.fits(runtime, partial, shard_view)
-            and PreparedGatherShards.fits(runtime, shard_view, partial))
+    if not (PreparedReduceScatter.fits(runtime, partial, shard_view)
+            and PreparedGatherShards.fits(runtime, shard_view, partial)):
+        return False
+    if requests is not None:
+        if partial.ndim != 2 or partial.dtype != torch.bfloat16 or partial.shape[1] * 2 % 16:
+            return False
+        edge_bytes = (1 + requests) * halo * partial.shape[1] * partial.element_size()
+        if not 0 < edge_bytes <= runtime.max_gather_bytes:
+            return False
+    if top_k is not None:
+        if type(top_k) is not int or top_k < 1 or top_k % 2:
+            return False
+        route_lanes = 4 * top_k
+        route_shard = torch.empty((rows // world, route_lanes), dtype=torch.bfloat16, device=partial.device)
+        route_gathered = torch.empty((rows, route_lanes), dtype=torch.bfloat16, device=partial.device)
+        if not PreparedGatherShards.fits(runtime, route_shard, route_gathered):
+            return False
+    return True
 
 
 class RowShardCollectives:

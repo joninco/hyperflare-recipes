@@ -3,8 +3,6 @@
 
 """Prepared recurrent corrections for sequential draws from parallel draft logits."""
 
-import weakref
-
 import torch
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
@@ -12,7 +10,6 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from triton.runtime.jit import MockTensor
 
-from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.triton import launch_triton, prepare_triton
 from .embedding import PreparedEmbedding
 from .linear import prepare_projection
@@ -67,86 +64,33 @@ def _corrected_logits_kernel(
     tl.store(Out + row * out_stride + cols, capped, mask=mask)
 
 
-def _split_context_weight(context_weight, session):
-    """Split a [3*rank, 2*hidden] context matrix into hidden and target-context halves."""
-    if isinstance(context_weight, tuple) and len(context_weight) == 2:
-        w_hidden, w_context = context_weight
-        hidden = w_hidden.shape[1] if isinstance(w_hidden, torch.Tensor) else w_hidden.in_features
-        return w_hidden, w_context, hidden
-
-    cache = None
-    if session is not None:
-        cache = getattr(session, "_recurrent_context_splits", None)
-        if cache is None:
-            cache = {}
-            session._recurrent_context_splits = cache
-
-    if isinstance(context_weight, torch.Tensor):
-        hidden = context_weight.shape[1] // 2
-        key = (id(context_weight), context_weight.data_ptr(), tuple(context_weight.shape))
-        if cache is not None and key in cache:
-            ref, w_hidden, w_context = cache[key]
-            if ref() is context_weight:
-                return w_hidden, w_context, hidden
-        w_hidden = persistent_copy(context_weight[:, :hidden].contiguous())
-        w_context = persistent_copy(context_weight[:, hidden:].contiguous())
-        if cache is not None:
-            cache[key] = (weakref.ref(context_weight), w_hidden, w_context)
-        return w_hidden, w_context, hidden
-
-    from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
-
-    hidden = context_weight.in_features // 2
-    if isinstance(context_weight, MXFP8LinearWeight) and context_weight.in_features % 2 == 0 and hidden % 32 == 0:
-        key = (id(context_weight), context_weight.weight.values.data_ptr(), context_weight.in_features)
-        if cache is not None and key in cache:
-            ref, w_hidden, w_context = cache[key]
-            if ref() is context_weight:
-                return w_hidden, w_context, hidden
-        from b12x.gemm._shared.wo_mxfp8 import materialize_mxfp8_scale_rows
-        from b12x.gemm.blockscaled import pack_weight
-
-        values = context_weight.weight.values.squeeze(-1)
-        scales = materialize_mxfp8_scale_rows(context_weight.weight).view(torch.uint8).squeeze(0)
-        w_hidden = pack_weight(
-            values[:, :hidden].contiguous(),
-            scales[:, :hidden // 32].contiguous(),
-            recipe="mxfp8",
-            allocate=persistent_empty,
-        )
-        w_context = pack_weight(
-            values[:, hidden:2 * hidden].contiguous(),
-            scales[:, hidden // 32:2 * hidden // 32].contiguous(),
-            recipe="mxfp8",
-            allocate=persistent_empty,
-        )
-        if cache is not None:
-            cache[key] = (weakref.ref(context_weight), w_hidden, w_context)
-        return w_hidden, w_context, hidden
-
-    return None, None, hidden
+def _weight_in_features(weight) -> int:
+    return weight.shape[1] if isinstance(weight, torch.Tensor) else weight.in_features
 
 
 class PreparedRecurrentProposalHead:
     """Keep recurrence state inside one block while retaining its actual sampled q."""
 
     def __init__(self, weights, tokens, *, session, name, workspace=None, max_steps=7):
+        if type(max_steps) is not int or max_steps < 1:
+            raise ValueError("max_steps must be a positive integer")
         rows, device = tokens.numel(), tokens.device
         rank = weights.embedding.shape[1]
-        w_hidden, w_context, hidden = _split_context_weight(weights.context_weight, session)
+        w_hidden = getattr(weights, "hidden_weight", None)
+        w_context = weights.context_weight
+        self._split_context = w_hidden is not None
+        if self._split_context:
+            hidden = _weight_in_features(w_hidden)
+            if _weight_in_features(w_context) != hidden:
+                raise ValueError("split recurrent hidden_weight and context_weight must share input width")
+        else:
+            hidden = _weight_in_features(w_context) // 2
         self.rows, self.rank, self.hidden = rows, rank, hidden
         self.max_steps = max_steps
         self.softcap = float(weights.softcap)
         self.context_bias = weights.bias
-        self.hidden_weight = w_hidden
-        self.context_weight = w_context
-        self._split_context = w_hidden is not None
         self._hidden_quantized = w_hidden is not None and not isinstance(w_hidden, torch.Tensor)
-        self._context_quantized = (
-            (not isinstance(w_context, torch.Tensor))
-            if w_context is not None
-            else (not isinstance(weights.context_weight, torch.Tensor))
-        )
+        self._context_quantized = not isinstance(w_context, torch.Tensor)
         self._dynamic_quantized = not isinstance(weights.state_weight, torch.Tensor)
 
         embedding = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
@@ -164,14 +108,8 @@ class PreparedRecurrentProposalHead:
 
         if self._split_context:
             single_hidden = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
-            batch_hidden = torch.empty((rows * max_steps, hidden), dtype=torch.bfloat16, device=device)
             ctx_out = raw_bf16 if self._context_quantized else raw_fp32
             hid_out = raw_bf16 if self._hidden_quantized else raw_fp32
-            batch_out = torch.empty(
-                (rows * max_steps, 3 * rank),
-                dtype=torch.bfloat16 if self._hidden_quantized else torch.float32,
-                device=device,
-            )
             self.context_proj = prepare_projection(
                 single_hidden, w_context, ctx_out,
                 session=session, name=name + ".context", workspace=workspace,
@@ -180,21 +118,28 @@ class PreparedRecurrentProposalHead:
                 single_hidden, w_hidden, hid_out,
                 session=session, name=name + ".hidden", workspace=workspace,
             ).functional(session=session)
-            self.hidden_batch = prepare_projection(
-                batch_hidden, w_hidden, batch_out,
-                session=session, name=name + ".hidden_batch", workspace=workspace,
-            ).functional(session=session)
+            if max_steps > 1:
+                batch_hidden = torch.empty((rows * max_steps, hidden), dtype=torch.bfloat16, device=device)
+                batch_out = torch.empty(
+                    (rows * max_steps, 3 * rank),
+                    dtype=torch.bfloat16 if self._hidden_quantized else torch.float32,
+                    device=device,
+                )
+                self.hidden_batch = prepare_projection(
+                    batch_hidden, w_hidden, batch_out,
+                    session=session, name=name + ".hidden_batch", workspace=workspace,
+                ).functional(session=session)
+            else:
+                self.hidden_batch = self.hidden_step
             self.context = None
-            self._ctx_buf = persistent_empty((rows, 3 * rank), dtype=torch.float32, device=device)
         else:
             context = torch.empty((rows, 2 * hidden), dtype=torch.bfloat16, device=device)
             ctx_out = raw_bf16 if self._context_quantized else raw_fp32
             self.context = prepare_projection(
-                context, weights.context_weight, ctx_out,
+                context, w_context, ctx_out,
                 session=session, name=name + ".context", workspace=workspace,
             ).functional(session=session)
-            self.context_proj = self.hidden_step = self.hidden_batch = self._ctx_buf = None
-        self._ctx_cache_meta = None
+            self.context_proj = self.hidden_step = self.hidden_batch = None
 
         dyn_out = raw_bf16 if self._dynamic_quantized else raw_fp32
         self.dynamic = prepare_projection(
@@ -255,6 +200,12 @@ class PreparedRecurrentProposalHead:
             projected = projected.float()
         return projected + self.context_bias
 
+    def precompute_context(self, context: torch.Tensor) -> torch.Tensor | None:
+        """Project target context once per draft round when hidden and context weights are split."""
+        if not self._split_context:
+            return None
+        return self._project_context(context)
+
     def _project_hidden_batch(self, flat_in: torch.Tensor) -> torch.Tensor:
         flat_rows = flat_in.shape[0]
         batch_cap = self.rows * self.max_steps
@@ -263,17 +214,6 @@ class PreparedRecurrentProposalHead:
         if flat_rows == self.rows:
             return self.hidden_step(flat_in)
         if flat_rows < batch_cap:
-            if not self._hidden_quantized and not self.hidden_batch.dense:
-                from b12x.gemm import bf16_gemv
-
-                out = torch.empty((flat_rows, 3 * self.rank), dtype=torch.float32, device=flat_in.device)
-                return bf16_gemv.mm(flat_in, self.hidden_weight, out=out, plan=self.hidden_batch.plan)
-            if self._hidden_quantized and not self.hidden_batch.sm103:
-                from b12x.gemm import blockscaled
-
-                out = torch.empty((flat_rows, 3 * self.rank), dtype=torch.bfloat16, device=flat_in.device)
-                ws = torch.empty(self.hidden_batch.workspace_nbytes, dtype=torch.uint8, device=flat_in.device)
-                return blockscaled.mm(flat_in, self.hidden_weight, out=out, plan=self.hidden_batch.plan, workspace=ws)
             padded = torch.zeros((batch_cap, self.hidden), dtype=flat_in.dtype, device=flat_in.device)
             padded[:flat_rows].copy_(flat_in)
             return self.hidden_batch(padded)[:flat_rows]
@@ -303,21 +243,6 @@ class PreparedRecurrentProposalHead:
         if projected.dtype != torch.float32:
             projected = projected.float()
         return projected.view(*prefix, 3 * self.rank)
-
-    def _get_ctx_proj(self, context: torch.Tensor) -> torch.Tensor:
-        if torch.compiler.is_compiling() or get_proxy_mode() is not None:
-            return self._ctx_buf
-        capturing = context.is_cuda and torch.cuda.is_current_stream_capturing()
-        stream = torch.cuda.current_stream(context.device).cuda_stream if context.is_cuda else 0
-        meta = self._ctx_cache_meta
-        if meta is not None:
-            ref, ptr, version, was_capturing, cached_stream = meta
-            if (ref() is context and ptr == context.data_ptr() and version == context._version
-                    and was_capturing == capturing and cached_stream == stream):
-                return self._ctx_buf
-        self._ctx_buf.copy_(self._project_context(context))
-        self._ctx_cache_meta = (weakref.ref(context), context.data_ptr(), context._version, capturing, stream)
-        return self._ctx_buf
 
     def _apply_corrected_logits(self, base, correction, out):
         has_base = base is not None
@@ -367,26 +292,18 @@ class PreparedRecurrentProposalHead:
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_logits_programs"] = {}
-        state["_ctx_cache_meta"] = None
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
 
     def begin(self, hidden):
-        if self._split_context and hidden.ndim == 2 and hidden.shape == (self.rows, self.hidden):
-            self._ctx_buf.copy_(self._project_context(hidden))
-            if not (torch.compiler.is_compiling() or get_proxy_mode() is not None):
-                capturing = hidden.is_cuda and torch.cuda.is_current_stream_capturing()
-                stream = torch.cuda.current_stream(hidden.device).cuda_stream if hidden.is_cuda else 0
-                self._ctx_cache_meta = (weakref.ref(hidden), hidden.data_ptr(), hidden._version, capturing, stream)
-        elif not (torch.compiler.is_compiling() or get_proxy_mode() is not None):
-            self._ctx_cache_meta = None
         return torch.zeros((hidden.shape[0], self.rank), dtype=torch.bfloat16, device=hidden.device)
 
-    def step(self, state, previous, hidden, context, base, *, hid_proj=None, out=None):
+    def step(self, state, previous, hidden, context, base, *, hid_proj=None, ctx_proj=None, out=None):
         if self._split_context:
-            ctx_proj = self._get_ctx_proj(context)
+            if ctx_proj is None:
+                ctx_proj = self._project_context(context)
             if hid_proj is None:
                 hid_in = hidden if hidden.is_contiguous() else hidden.contiguous()
                 hid_proj = self.hidden_step(hid_in)

@@ -124,8 +124,11 @@ class ModelWeights:
 
                 dflash_config = load_dflash_config(draft_snapshot, c.text)
                 c = replace(c, draft=dflash_config)
-                draft = DFlashWeights.load(draft_snapshot, dflash_config, device, shard,
-                                           progress=progress, online_mxfp8=(draft_body_quantization == "mxfp8"))
+                draft = DFlashWeights.load(
+                    draft_snapshot, dflash_config, device, shard,
+                    progress=progress,
+                    online_mxfp8=(draft_body_quantization == "mxfp8" or (online_mxfp8 and not mxfp8_vocabulary_head)),
+                )
                 if draft_head_quantization is not None and not shared:
                     draft_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[draft_head_quantization](head)
             else:

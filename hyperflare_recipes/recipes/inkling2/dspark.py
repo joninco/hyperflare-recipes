@@ -266,9 +266,10 @@ class PreparedDraft:
         self.head = prepare_projection(head_source, head_weight, head_output,
             session=session, name=name + ".head", workspace=workspace,
             activation_mode="a16" if not isinstance(head_weight, torch.Tensor) else "auto").functional(session=session)
+        max_steps = max(logit_slice[1] - logit_slice[0], 1) if logit_slice is not None else max(d.block_size - 1, 1)
         self.recurrent = PreparedRecurrentProposalHead(weights.draft.recurrent,
             torch.zeros(metadata.lengths.numel(), dtype=torch.int64, device=device),
-            session=session, name=name + ".recurrent", workspace=workspace)
+            session=session, name=name + ".recurrent", workspace=workspace, max_steps=max_steps)
 
     def release_outputs(self):
         return self

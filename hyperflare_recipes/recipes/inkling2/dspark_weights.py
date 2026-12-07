@@ -76,17 +76,18 @@ class DraftLayerWeights:
     mlp: MLPWeights
 
 
-@weight_container(('embedding', 'state_weight', 'context_weight', 'bias', 'head', 'head_bias', 'context_norm'))
+@weight_container(('embedding', 'state_weight', 'hidden_weight', 'context_weight', 'bias', 'head', 'head_bias', 'context_norm'))
 @dataclass(frozen=True)
 class RecurrentWeights:
     embedding: torch.Tensor
     state_weight: torch.Tensor
-    context_weight: torch.Tensor
+    context_weight: object
     bias: torch.Tensor
-    head: torch.Tensor
+    head: object
     head_bias: torch.Tensor
     context_norm: torch.Tensor
     softcap: float = 30.
+    hidden_weight: object | None = None
 
 
 def fold_recurrent_head(head, hidden_out, hidden_bias, *, chunk=4096, temporary=False):
@@ -208,12 +209,22 @@ class DraftWeights:
             elif markov_head_quantization is not None:
                 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
                 head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[markov_head_quantization](head)
-            context_weight = state[:, 2 * rank:].contiguous()
+            hidden_weight = state[:, 2 * rank:2 * rank + hidden].contiguous()
+            context_weight = state[:, 2 * rank + hidden:].contiguous()
+            hidden_weight = (quantize_bf16_linear_as_mxfp8(hidden_weight)
+                             if quantize_attention else persistent_copy(hidden_weight))
             context_weight = (quantize_bf16_linear_as_mxfp8(context_weight)
                               if quantize_attention else persistent_copy(context_weight))
-            recurrent = RecurrentWeights(embedding, persistent_copy(state[:, :2 * rank].contiguous()),
-                context_weight, persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
-                head, head_bias, vector("markov_head.dflare_norm.weight", hidden))
+            recurrent = RecurrentWeights(
+                embedding=embedding,
+                state_weight=persistent_copy(state[:, :2 * rank].contiguous()),
+                hidden_weight=hidden_weight,
+                context_weight=context_weight,
+                bias=persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
+                head=head,
+                head_bias=head_bias,
+                context_norm=vector("markov_head.dflare_norm.weight", hidden),
+            )
             draft_head = None
             if draft_head_quantization is not None:
                 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head

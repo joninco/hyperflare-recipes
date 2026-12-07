@@ -223,7 +223,8 @@ class PreparedDecoder:
         rows = route_gather = None
         halo = text.convolution_width - 1
         if (mode == "prefill" and row_shard_prefill
-                and row_sharding_fits(runtime, partial, halo=halo, minimum_rows=SHARDED_PREFILL_ROWS)):
+                and row_sharding_fits(runtime, partial, halo=halo, minimum_rows=SHARDED_PREFILL_ROWS,
+                                      requests=metadata.lengths.numel(), top_k=text.experts_per_token)):
             shards = RowShards.of(weights.rank, weights.world, tokens, device, halo=halo)
             collectives = dict(runtime=runtime, session=session, coordinator=coordinator, examples=examples)
             rows = RowShardCollectives(shards, text.hidden, requests=metadata.lengths.numel(),

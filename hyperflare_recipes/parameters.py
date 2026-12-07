@@ -291,6 +291,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
     inherit_dflash2_draft_body: bool = True
+    inherit_draft_body_methods: tuple[str, ...] | None = None
     requires_speculation: bool = False
 
     def __post_init__(self):
@@ -356,12 +357,21 @@ class OnlineMXFP8Parameters(ParameterGroup):
         ]
         root = context.root
         draft_quant = None if root is None else getattr(root, "draft_quantization", None)
-        body_methods = ("dflash2", "dfly2") if draft_quant is None else draft_quant.draft_body_methods
+        body_methods = (
+            self.inherit_draft_body_methods
+            if self.inherit_draft_body_methods is not None
+            else (("dflash2", "dfly2") if draft_quant is None else draft_quant.draft_body_methods)
+        )
+        spec = None if root is None else root.speculation
+        spec_method = (
+            None if spec is None else (
+                draft_quant.effective_method(spec) if draft_quant is not None else spec.method
+            )
+        )
         if (
             self.inherit_dflash2_draft_body
-            and root is not None
-            and root.speculation is not None
-            and root.speculation.method in body_methods
+            and spec is not None
+            and spec_method in body_methods
             and self.enabled
             and eff_scope == "all"
         ):
@@ -431,7 +441,13 @@ class DraftQuantizationParameters(ParameterGroup):
     draft_head_choices: tuple[str, ...] = ()
     draft_body_choices: tuple[str, ...] = ()
     draft_body_methods: tuple[str, ...] = ("dflash2", "dfly2")
+    default_method: str | None = None
     markov_head_choices: tuple[str, ...] = ()
+
+    def effective_method(self, speculation) -> str | None:
+        if speculation is None:
+            return None
+        return speculation.method if speculation.method is not None else self.default_method
 
     def validate(self, context: ParameterContext) -> None:
         alias = context.alias
@@ -450,8 +466,11 @@ class DraftQuantizationParameters(ParameterGroup):
                 if label == "--draft-body-quantization":
                     raise UsageError("draft body quantization requires positive learned draft depth")
                 raise UsageError("draft head quantization requires positive learned draft depth")
+        method = self.effective_method(spec)
         if (self.draft_body_quantization is not None and spec is not None
-                and self.draft_body_methods and spec.method not in self.draft_body_methods):
+                and method not in self.draft_body_methods):
+            if not self.draft_body_methods:
+                raise UsageError(f"--draft-body-quantization is not supported for {alias}")
             methods = " or ".join(self.draft_body_methods)
             raise UsageError(f"--draft-body-quantization requires --speculative-method {methods}")
 

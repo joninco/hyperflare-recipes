@@ -189,7 +189,7 @@ def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
 
 @torch.no_grad()
 def mxfp8_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
-    """Prepare an MXFP8 proposal head while retaining the BF16 target weights.
+    """Quantize a BF16 [vocab, hidden] vocabulary or proposal head shard to MXFP8.
 
     Each 32-value input block uses E4M3 values and a power-of-two scale rounded
     upward from its maximum magnitude. Chunking bounds conversion storage.
