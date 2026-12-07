@@ -137,6 +137,14 @@ class PreparationConfig(BasePreparationConfig):
     def tiered_moe_offload(self):
         return self.parameters.tiered_moe_offload
 
+    @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
+    def draft_projection_quantization(self) -> str | None:
+        return self.parameters.draft_projection_quantization
+
     def __post_init__(self):
         if not isinstance(self.parameters, Glm53Parameters):
             raise TypeError("GLM-5.3 PreparationConfig requires Glm53Parameters")
@@ -147,6 +155,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("GLM verification storage supports at most seven draft tokens")
         if self.expert_activation not in ("auto", "a4", "a16"):
             raise ValueError("GLM expert activation must be auto, a4, or a16")
+        if self.draft_head_quantization not in (None, "nvfp4"):
+            raise ValueError("GLM draft head quantization must be None or 'nvfp4'")
+        if self.draft_projection_quantization not in (None, "nvfp4"):
+            raise ValueError("GLM draft projection quantization must be None or 'nvfp4'")
+        if (self.draft_head_quantization is not None or self.draft_projection_quantization is not None) and (
+                not self.mtp or self.parameters.speculation.draft_tokens < 1):
+            raise ValueError("draft precision overrides require positive learned draft depth")
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -350,9 +365,12 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                 expert_activation=expert_activation,
                                 expand_expert_scales=config.expand_expert_scales,
+                                draft_head_quantization=config.draft_head_quantization,
+                                draft_projection_quantization=config.draft_projection_quantization,
                                 language_model_only=config.language_model_only,
                                 tiered_packer=tiered.packer)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+    torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -468,12 +486,17 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         tuning_payload = {"config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
+        forward_namespace = dict(tiered.identity_fields())
+        if config.draft_head_quantization is not None:
+            forward_namespace["draft_head_quantization"] = config.draft_head_quantization
+        if config.draft_projection_quantization is not None:
+            forward_namespace["draft_projection_quantization"] = config.draft_projection_quantization
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
-        identity = hashlib.sha256(json.dumps({**tuning_payload, **tiered.identity_fields()}, sort_keys=True).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            device=device, checkpoint=tuning_identity, forward_namespace=forward_namespace,
             workload_schema="glm-text-stack-tp-v1",
             numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
@@ -670,9 +693,11 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     storage = vision_metadata = feedback = prefill_feedback = None
     if speculation is not None:
         speculation.release_examples()
+    torch.cuda.empty_cache()
     memory(f"after graph catalog (operator scratch {arena.nbytes >> 20} MiB)")
     with phase(progress, "Prepare and tune kernels") as stage, transient:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+    torch.cuda.empty_cache()
     if context is not None and context.selection_tuning is not None:
         with phase(progress, "Tune prefill context transport"), (
                 contextlib.nullcontext() if core_storage is None else core_storage.transient()):
@@ -691,6 +716,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     trials, _ = capture_forwards(forwards, signatures, session=session, device=device,
         stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
         compile_decoder=False, progress=progress, label="Measure graph memory", warmup_storage=core_storage)
+    torch.cuda.empty_cache()
     from ignition.preparation.host_memory import COMPILED_FORWARD_BYTES, device_memory_info
 
     # An integrated GPU's allocatable memory includes the reclaimable RAM CUDA's free memory excludes.
@@ -759,6 +785,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             for graph in trials.values():
                 graph.reset()
             trials.clear()
+            torch.cuda.empty_cache()
         memory("after KV allocation")
 
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,

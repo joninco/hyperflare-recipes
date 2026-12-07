@@ -26,6 +26,53 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
+_ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_ZERO_ADDEND_MAX: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _can_weakref_key(obj) -> bool:
+    if obj is None:
+        return False
+    try:
+        hash(weakref.ref(obj))
+    except TypeError:
+        return False
+    return True
+
+
+def _zero_addend_scope(session, runtime):
+    """Scope shared zero-addend priming buffers to the active preparation session."""
+    scope = session if session is not None else runtime
+    return scope if _can_weakref_key(scope) else None
+
+
+def _register_zero_addend(scope, source: torch.Tensor) -> None:
+    if not _can_weakref_key(scope) or not source.is_contiguous():
+        return
+    sizes = _ZERO_ADDEND_MAX.get(scope)
+    if sizes is None:
+        sizes = {}
+        _ZERO_ADDEND_MAX[scope] = sizes
+    key = (source.device, source.dtype)
+    sizes[key] = max(sizes.get(key, 0), source.numel())
+
+
+def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
+    """Return a shared read-only zero buffer per preparation session for addend priming."""
+    if not _can_weakref_key(scope) or not source.is_contiguous():
+        return torch.zeros_like(source)
+    cache = _ZERO_ADDENDS.get(scope)
+    if cache is None:
+        cache = {}
+        _ZERO_ADDENDS[scope] = cache
+    key = (source.device, source.dtype)
+    buf = cache.get(key)
+    needed = source.numel()
+    target = max(needed, _ZERO_ADDEND_MAX.get(scope, {}).get(key, 0))
+    if buf is None or buf.numel() < needed:
+        buf = torch.zeros(target, dtype=source.dtype, device=source.device)
+        cache[key] = buf
+    return buf[:needed].view(source.shape)
 
 
 # Staging bank of one single-host variable-length gather (PreparedVarlenGather), in bytes.
@@ -446,10 +493,14 @@ class PreparedAllReduce:
             self.fused_addend = bool(has_addend and _roce_supports_addend(runtime, source))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_reduce")
             group = runtime.group
-            zero_addend = torch.zeros_like(source) if self.fused_addend else None
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
-                if zero_addend is not None and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
+                if fused_addend and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
+                    zero_addend = _shared_zero_addend(zero_scope, source)
                     return PreparedCall(
                         run=lambda: state.all_reduce(source, out=output, addend=zero_addend),
                         output=output,
@@ -486,9 +537,13 @@ class PreparedAllReduce:
                 self.fused_addend = True
             self.plan = runtime.plan(source, out=output, **plan_options)
             group = runtime.exchange_group
-            zero_addend = torch.zeros_like(source) if self.fused_addend else None
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
+                zero_addend = _shared_zero_addend(zero_scope, source) if fused_addend else None
                 if state.query.surface == "PCIeTwoShotBF16.all_reduce":
                     if zero_addend is not None:
                         call = pcie.twoshot_prepared_call(

@@ -529,7 +529,7 @@ class PreparedDecoder:
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
-                 lookahead_inputs=None):
+                 lookahead_inputs=None, vocabulary_parallel: bool = False):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -1290,17 +1290,26 @@ class PreparedDecoder:
             state.prepare_residual(scratch.residual[:1], single_row=True)
         else:
             state.prepare_residual(scratch.residual)
+        if vocabulary_parallel and not verification:
+            raise ValueError("vocabulary-parallel Qwen decoder requires verification mode")
+        self.vocabulary_parallel = bool(vocabulary_parallel)
+        self.local_logits = None
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
+            local_out = scratch.local_logits if (self.vocabulary_parallel and scratch.local_logits is not None) else scratch.logits
             self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                scratch.logits, session=session, name=f"{name}.lm_head")
+                local_out, session=session, name=f"{name}.lm_head")
+            self.local_logits = local_out
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
             self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, session=session,
-                coordinator=coordinator, name=f"{name}.lm_head")
+                scratch.local_logits, scratch.local_logits if self.vocabulary_parallel else scratch.logits,
+                runtime=vocabulary_runtime, session=session,
+                coordinator=coordinator, name=f"{name}.lm_head",
+                gather=not self.vocabulary_parallel)
+            self.local_logits = scratch.local_logits
         self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, weights.tree.lm_head.weight,
             vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
@@ -1539,6 +1548,7 @@ class PreparedDecoder:
         self.state.functional()
         self.scratch = self.residual_output = None
         self.auxiliary = None
+        self.local_logits = None
         self._runtime = self._barrier_runtime = self._coordinator = None
 
     @staticmethod

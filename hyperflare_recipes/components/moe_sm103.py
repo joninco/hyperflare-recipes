@@ -806,8 +806,8 @@ class Sm103RoutedExperts:
 
     def __init__(self, source, experts: Sm103Experts, ids, weights, output, *, session, name: str,
                  workspace: ScratchArena | torch.Tensor | None = None,
-                 router_plan=None, a4_prefill=False, router=None, route_output=None,
-                 reserve_sms: int = 0):
+                 router_plan=None, a4_prefill=False, a4_prefill_terms: int | None = None,
+                 router=None, route_output=None, reserve_sms: int = 0):
         from hyperflare_recipes.components.moe import RouterScratch
 
         if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
@@ -815,7 +815,7 @@ class Sm103RoutedExperts:
         if isinstance(workspace, ScratchArena):
             reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
 
-        if a4_prefill:
+        if a4_prefill or a4_prefill_terms is not None:
             raise ValueError("SM103 routed experts do not provide A4 prefill for A16 experts")
         if source.ndim != 2 or source.shape[1] != experts.hidden_size or ids.ndim != 2:
             raise ValueError("SM103 routed experts require [tokens, hidden] source and [tokens, top_k] routes")

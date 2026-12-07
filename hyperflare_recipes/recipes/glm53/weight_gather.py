@@ -28,6 +28,7 @@ from hyperflare_recipes.components.collectives import (
     ordered_gather_shards,
     stream_event_wait,
 )
+from hyperflare_recipes.components.linear import mxfp8_scale_mma_storage
 from hyperflare_recipes.components.weights import GroupedLinearWeights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
@@ -41,7 +42,7 @@ def _is_mxfp8_weight(weight) -> bool:
 
 def _mxfp8_scale_phys(weight) -> torch.Tensor:
     """Return the zero-copy contiguous [1, m_tiles, k_tiles, 32, 4, 4] byte view of scale_mma."""
-    return weight.weight.scale_mma.permute(5, 2, 4, 0, 1, 3).view(torch.uint8)
+    return mxfp8_scale_mma_storage(weight.weight.scale_mma)
 
 
 def _mxfp8_from_parts(values: torch.Tensor, scale_phys_u8: torch.Tensor, *,

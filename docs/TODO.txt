@@ -437,6 +437,31 @@
     SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`
     and exported-core serving pass numerical parity on each target.
 
+[ ] Export and qualify Qwen3.8-Flash-Next and Qwen4-35B DFlash2 runtime cores
+    end-to-end through `flare run` (GSM8K parity, serving throughput,
+    `--embedding-table-storage`, concurrency, and
+    `flare_speculative_rounds_total` / `flare_speculative_gpu_nanoseconds_total`
+    counters), and qualify the fused draft/context/window-staging/GDN-commit/
+    sparse-verification/logprobs stack across unverified targets: TP2 CUDA
+    suites, SM103 and SM121 GPUs, TP4/TP16 and cross-host RoCE over
+    `target_topk_gather` and `logprob_gather`, and checkpoint-gated suites
+    (`test_dflash2_mxfp8_cuda.py`, `test_qwen38_dense_dflash.py`,
+    `test_inkling2_mini.py`, `test_preparation_state_backing_cuda.py`). Close
+    when exported-core `flare run` serving and every listed target pass
+    numerical parity and capture checks.
+
+[ ] Qualify Inkling 2 Small TP4 (4x GB10) and Inkling 2 Mini TP1 (1x GB10)
+    exported cores prepared with `--online-mxfp8` (both `all` and
+    `with-vocabulary-head` scopes), `--draft-body-quantization mxfp8`,
+    `--markov-head-quantization fp8`, `--expert-scale-compression csf`, and
+    `--row-shard-prefill`. Measure matched before/after `flare run` throughput,
+    mean accepted tokens per round, logit and greedy agreement against the
+    unquantized baseline cores, and multi-length prefill sweeps beyond 8,707
+    tokens; reconcile `scale_compressed_device_bytes["csf"]` in
+    `hyperflare_recipes/recipes/inkling2/recipe.py` against the measured TP4
+    resident delta once recorded. Close when matched baselines and accuracy
+    results are documented in `docs/model-preparation.md`.
+
 [ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
     at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103
     (including verifying calibrated FP8 KV scales on SM103 where unit-scaled

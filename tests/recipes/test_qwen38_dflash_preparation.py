@@ -720,3 +720,199 @@ def test_qwen38_dflash_prefill_context_and_draft_attention_mrope_cuda_graph():
     attended = torch.einsum("hqk,khd->qhd", scores.softmax(-1), all_v).bfloat16()
     expected = F.linear(attended.flatten(1), layer_w.output)
     torch.testing.assert_close(out_attn, expected, rtol=3e-2, atol=2.5e-2)
+
+
+def test_qwen38_dflash_enables_vocabulary_topk_and_local_lm_head():
+    """Qwen3.8 DFlash2 derives vocabulary_top_k=32 and wires local-only PreparedVocabularyProjection."""
+    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+    from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE
+
+    assert bounded_vocabulary_top_k(RECIPE.sampling_defaults) == 32
+    assert bounded_vocabulary_top_k(QWEN4_35B_RECIPE.sampling_defaults) == 32
+
+    # PreparedVocabularyProjection(..., gather=False) keeps local_only=True with no all-gather handle.
+    source = torch.zeros((16, 64), dtype=torch.bfloat16)
+    weight = torch.zeros((128, 64), dtype=torch.bfloat16)
+    local_out = torch.zeros((16, 128), dtype=torch.bfloat16)
+    dummy_session = SimpleNamespace(prepare=lambda *a, **kw: None)
+    proj = PreparedVocabularyProjection(
+        source, weight, local_out, local_out,
+        runtime=SimpleNamespace(world_size=2), session=dummy_session, coordinator=None,
+        name="qwen38.target.lm_head", gather=False,
+    )
+    assert proj.local_only is True
+    assert not hasattr(proj, "gather")
+
+
+@pytest.mark.parametrize("width", [1, 8])
+def test_parallel_draft_round_vocabulary_topk_wires_sharded_target_sparse_verify_and_parallel_logprobs(
+    monkeypatch, width,
+):
+    """PreparedParallelDraftRound with vocabulary_top_k uses local logits, sparse verification, and parallel logprobs."""
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.sampling import DeviceRequestState
+    from hyperflare_recipes.components import parallel_draft, vocabulary_logprobs, vocabulary_topk
+    from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+    from hyperflare_recipes.components.speculation import SpeculativeAcceptance, SpeculativeRngState
+    from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+    from hyperflare_recipes.components.vocabulary_topk import (
+        PreparedSparseChainVerification,
+        PreparedVocabularyTopKDistributions,
+    )
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs
+
+    batch, vocab, local_vocab, world = 4, 256, 128, 2
+    device = torch.device("cpu")
+    requests = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    inputs = DecoderInputs.allocate(device, context=256, tokens=batch * width, capacity=batch)
+    inputs.query_lengths.fill_(width)
+    completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + width), device=device)
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+    sequence = torch.zeros((1,), dtype=torch.int64, device=device)
+    rng = SpeculativeRngState.allocate(device, capacity=batch)
+    pool = SimpleNamespace(backing=torch.zeros((batch, 16), dtype=torch.uint8, device=device), memory_capacity=torch.tensor([batch, 8]))
+
+    decoder_kwargs_seen = []
+
+    class FakeDecoder:
+        def __init__(self, **kwargs):
+            decoder_kwargs_seen.append(kwargs)
+            self.auxiliary = None
+            self.local_logits = torch.zeros((batch * width, local_vocab), dtype=torch.bfloat16, device=device)
+            self.scratch = SimpleNamespace(logits=torch.zeros((batch * width, vocab), dtype=torch.bfloat16, device=device))
+
+        def release_outputs(self):
+            self.local_logits = None
+
+    class FakeDraft:
+        selector = None
+        recurrent = None
+        logit_shape = (batch * 8, vocab)
+        logit_dtype = torch.bfloat16
+
+        def release_outputs(self):
+            pass
+
+    class FakeBatch:
+        validation_input = torch.zeros((1,), dtype=torch.int32, device=device)
+        validation_sum = torch.zeros((1,), dtype=torch.int32, device=device)
+
+        def functional(self):
+            return self
+
+    class FakeAllReduce:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeAllGather:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeBroadcast:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeDraftDist:
+        broadcast = None
+
+        def __init__(self, *args, **kwargs):
+            self.proposal = self
+            self.bound_write_dense = None
+
+        def bind_logits(self, *args, **kwargs):
+            pass
+
+        def bind_support(self, ids, probs, *, write_dense=True):
+            self.bound_write_dense = write_dense
+
+        def prepare(self):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(parallel_draft, "prepare_batch", lambda *a, **kw: FakeBatch())
+    monkeypatch.setattr(parallel_draft, "PreparedAllReduce", FakeAllReduce)
+    monkeypatch.setattr(parallel_draft, "PreparedDraftDistribution", FakeDraftDist)
+    monkeypatch.setattr(vocabulary_topk, "PreparedAllGather", FakeAllGather)
+    monkeypatch.setattr(vocabulary_logprobs, "PreparedAllGather", FakeAllGather)
+    monkeypatch.setattr(
+        __import__("hyperflare_recipes.components.collectives", fromlist=["PreparedBroadcast"]),
+        "PreparedBroadcast",
+        FakeBroadcast,
+    )
+    monkeypatch.setattr(PreparedVocabularyTopKDistributions, "prepare", lambda self: setattr(self, "operations", (SimpleNamespace(args=(), local_slots=()),)))
+    monkeypatch.setattr(PreparedSparseChainVerification, "prepare", lambda self: setattr(self, "kernel", SimpleNamespace(args=tuple(range(23)), local_slots=())))
+    monkeypatch.setattr(PreparedVocabularyParallelLogprobs, "prepare", lambda self: setattr(self, "operations", (SimpleNamespace(args=(), local_slots=()),)))
+
+    class FakeScratch:
+        def rows(self, tokens, samples):
+            return SimpleNamespace(tokens=tokens, samples=samples)
+
+    fake_rt = SimpleNamespace(world_size=world)
+    owner = SimpleNamespace(
+        pool=pool,
+        inputs=inputs,
+        requests=requests,
+        completion=completion,
+        frame=frame,
+        sequence=sequence,
+        rng=rng,
+        tables=None,
+        scratch=FakeScratch(),
+        draft_scratch=FakeScratch(),
+        session=None,
+        workspace=None,
+        page_tokens=64,
+        block_size=8,
+        logit_offset=1,
+        collectives=dict(runtime=None, vocabulary_runtime=fake_rt, coordinator=None),
+        weights=SimpleNamespace(
+            shard=TensorParallelShard(1, world),
+            config=SimpleNamespace(draft=SimpleNamespace(noise_token=0)),
+        ),
+        forwards=SimpleNamespace(
+            decoder=lambda *a, **kw: FakeDecoder(**kw),
+            context=lambda *a, **kw: SimpleNamespace(functional=lambda: None),
+            draft=lambda *a, **kw: FakeDraft(),
+            markov=None,
+        ),
+        markov_runtime=None,
+        result_runtime=fake_rt,
+        block_proposal_broadcast=True,
+        vocabulary_top_k=32,
+        target_topk_runtime=fake_rt,
+        logprob_runtime=fake_rt,
+    )
+
+    round_op = PreparedParallelDraftRound(owner, batch, width, f"test.w{width}")
+    assert round_op.sparse_verification is True
+    assert round_op.probabilities is None
+    assert decoder_kwargs_seen[0].get("vocabulary_parallel") is True
+
+    round_op.prepare()
+    target, proposals, verify, commit = round_op.operations
+    assert isinstance(target, PreparedVocabularyTopKDistributions)
+    assert int(target.vocabulary_offset.item()) == local_vocab
+    assert isinstance(verify, PreparedSparseChainVerification)
+    assert isinstance(commit.logprobs, PreparedVocabularyParallelLogprobs)
+    assert int(commit.logprobs.offset.item()) == local_vocab
+    if width > 1:
+        assert isinstance(round_op.proposal_block, PreparedDraftBlockBroadcast)
+        assert round_op.proposal_block.write_dense is False
+        assert all(p.bound_write_dense is False for p in proposals)
+    else:
+        assert round_op.proposal_block is None
+        assert proposals == ()
