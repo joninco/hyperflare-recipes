@@ -196,8 +196,9 @@ class TieredMoeRuntime:
             self.control_tensor = self.control_region.device_view
             self._owns_control_region = True
 
-        # 2. Persistent completion slots, directory metadata, and startup status buffer.
+        # 2. Persistent completion slots, slot-ownership tracker, directory metadata, and startup status buffer.
         self.device_completions = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
+        self.comp_slot_expected = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.dir_meta = persistent_zeros((16 + 4 * L,), dtype=torch.int64, device=self.device)
         self.init_status = persistent_zeros((1,), dtype=torch.int32, device=self.device)
 
@@ -243,6 +244,7 @@ class TieredMoeRuntime:
             self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
             self.vram_slot_n_cmds, self.ram_slot_n_cmds, self.inflight_n_cmds, self.ram_inflight_n_cmds,
             self.ram_slot_format, self.vram_slot_needs_unpack,
+            self.comp_slot_expected,
         ]
         self._state_reads: list[torch.Tensor] = [
             t for i, t in enumerate(self.state_tensors) if i != 2
@@ -620,6 +622,7 @@ class TieredMoeRuntime:
                 atoms_per_expert, atom_bytes, sfb_bytes,
                 self.layout.b_w1, self.layout.b_w2,
                 self.config.hidden_size, i_atom, n64_repack,
+                self.comp_slot_expected,
             )
 
         with torch.cuda.stream(stream):
@@ -791,12 +794,6 @@ class TieredMoeAttachment:
         return bool(active is not None and active.uses_canonical_atoms)
 
     @property
-    def resident_layer_weights(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        if self.slab_packer is None:
-            return []
-        return self.slab_packer.resident_layer_weights
-
-    @property
     def canonical_w4a8_layout(self) -> ExpertSlabLayout | None:
         active = self.packer if self.packer is not None else self.slab_packer
         if active is not None and active.uses_canonical_atoms:
@@ -830,16 +827,78 @@ class TieredMoeAttachment:
 
     @staticmethod
     def checkpoint_key_for(manifest: Any) -> str | None:
-        """Return a short deterministic digest distinguishing checkpoints under one recipe tag."""
+        """Return a cryptographic content digest identifying the checkpoint's tensor payloads.
+
+        Hashes the full on-disk bytes of every checkpoint shard (parallelized across shards)
+        when ``manifest.snapshot`` and shard relative paths are present, so modifying any byte
+        in any expert tensor invalidates extent reuse even when safetensors headers and file
+        sizes stay unchanged. Remote manifests without cryptographic content digests return
+        ``None`` (refusing unverified reuse). Header-only synthetic stubs without ``snapshot``
+        fall back to a ``hdr:``-prefixed digest that separates default cache paths without
+        qualifying for blind canonical segment reuse.
+        """
+        from concurrent.futures import ThreadPoolExecutor
         import hashlib
+        import os
 
         shards = getattr(manifest, "shards", None)
         if not shards:
             return None
+
+        snapshot = getattr(manifest, "snapshot", None)
+        shard_rel_paths = [getattr(shard, "path", None) for shard in shards]
+        if snapshot is not None and all(isinstance(p, str) and p for p in shard_rel_paths):
+            snapshot_dir = Path(snapshot)
+            try:
+                from ignition.preparation.checkpoint_source import source_for
+            except Exception:
+                source_for = None
+
+            resolved_entries: list[tuple[str, str, Path | None, str | None]] = []
+            for shard, rel in zip(shards, shard_rel_paths, strict=True):
+                full_path = snapshot_dir / rel
+                hdr = str(getattr(shard, "header_sha256", "") or "")
+                remote = source_for(full_path) if source_for is not None else None
+                if remote is not None:
+                    remote_name = remote.name(full_path)
+                    info = remote.files.get(remote_name, {})
+                    remote_sha = info.get("sha256")
+                    if not isinstance(remote_sha, str) or len(remote_sha) < 32:
+                        return None
+                    resolved_entries.append((rel, hdr, None, remote_sha))
+                elif full_path.is_file():
+                    resolved_entries.append((rel, hdr, full_path, None))
+                else:
+                    return None
+
+            local_indices = [i for i, entry in enumerate(resolved_entries) if entry[2] is not None]
+            local_digests: dict[int, str] = {}
+            if local_indices:
+                def _hash_one(idx: int) -> tuple[int, str]:
+                    path = resolved_entries[idx][2]
+                    assert path is not None
+                    with path.open("rb") as fh:
+                        return idx, hashlib.file_digest(fh, "sha256").hexdigest()
+
+                if len(local_indices) == 1:
+                    i0, d0 = _hash_one(local_indices[0])
+                    local_digests[i0] = d0
+                else:
+                    workers = min(len(local_indices), max(2, min(16, os.cpu_count() or 4)))
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for idx, digest in pool.map(_hash_one, local_indices):
+                            local_digests[idx] = digest
+
+            combined = hashlib.sha256()
+            for idx, (rel, hdr, _path, remote_sha) in enumerate(resolved_entries):
+                content_sha = remote_sha if remote_sha is not None else local_digests[idx]
+                combined.update(f"{rel}\0{hdr}\0{content_sha}\n".encode())
+            return f"sha256:{combined.hexdigest()[:32]}"
+
         headers = [getattr(shard, "header_sha256", "") for shard in shards]
         if not any(headers):
             return None
-        return hashlib.sha256("\0".join(headers).encode()).hexdigest()[:16]
+        return f"hdr:{hashlib.sha256('\0'.join(headers).encode()).hexdigest()[:16]}"
 
     @classmethod
     def configure(

@@ -139,10 +139,23 @@ void tiered_moe_unpack_w4a8_from_atoms(
     int n64_repack
 ) {
     TORCH_CHECK(raw_slabs.is_cuda() && dst_w1.is_cuda() && dst_w2.is_cuda(), "tensors must be on CUDA");
-    TORCH_CHECK(atoms_per_expert > 0, "atoms_per_expert must be positive");
+    TORCH_CHECK(raw_slabs.is_contiguous() && dst_w1.is_contiguous() && dst_w2.is_contiguous(), "tensors must be contiguous");
     const int32_t count = static_cast<int32_t>(raw_slabs.size(0));
-    const int64_t b_w1 = dst_w1.numel() * dst_w1.element_size() / std::max<int64_t>(1, count);
-    const int64_t b_w2 = dst_w2.numel() * dst_w2.element_size() / std::max<int64_t>(1, count);
+    TORCH_CHECK(count > 0, "raw_slabs must contain at least one expert");
+    const int64_t total_w1 = dst_w1.numel() * dst_w1.element_size();
+    const int64_t total_w2 = dst_w2.numel() * dst_w2.element_size();
+    TORCH_CHECK(total_w1 % count == 0 && total_w2 % count == 0, "dst_w1/dst_w2 bytes must divide evenly by count");
+    const int64_t b_w1 = total_w1 / count;
+    const int64_t b_w2 = total_w2 / count;
+    validate_canonical_unpack_geometry(
+        atoms_per_expert, atom_bytes, 0, hidden_size, i_atom, n64_repack, b_w1, b_w2,
+        "tiered_moe_unpack_w4a8_from_atoms");
+    TORCH_CHECK(
+        slab_bytes >= static_cast<int64_t>(atoms_per_expert) * atom_bytes,
+        "slab_bytes (", slab_bytes, ") smaller than atoms_per_expert * atom_bytes");
+    TORCH_CHECK(
+        raw_slabs.numel() * raw_slabs.element_size() >= static_cast<int64_t>(count) * slab_bytes,
+        "raw_slabs buffer smaller than count * slab_bytes");
     auto stream = c10::cuda::getCurrentCUDAStream();
     unpack_w4a8_from_atoms_kernel<<<752, 256, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(raw_slabs.data_ptr()),
@@ -186,7 +199,12 @@ void tiered_moe_repack_w4a8_resident(
     TORCH_CHECK(total_w1 % E == 0 && total_w2 % E == 0, "resident repack tensor bytes must divide evenly by num_experts");
     const int64_t b_w1 = total_w1 / E;
     const int64_t b_w2 = total_w2 / E;
-    TORCH_CHECK(b_w1 % 4 == 0 && b_w2 % 4 == 0, "resident repack per-expert byte sizes must be multiples of 4");
+    validate_w4a8_matrix_geometry(
+        2 * intermediate_size, intermediate_size, hidden_size, n64_repack, b_w1,
+        "tiered_moe_repack_w4a8_resident.w13");
+    validate_w4a8_matrix_geometry(
+        hidden_size, hidden_size, intermediate_size, n64_repack, b_w2,
+        "tiered_moe_repack_w4a8_resident.w2");
     const int32_t chunk1 = static_cast<int32_t>(
         (scratch_w13.numel() * scratch_w13.element_size()) / std::max<int64_t>(1, b_w1));
     const int32_t chunk2 = static_cast<int32_t>(

@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
+import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import struct
 from typing import TYPE_CHECKING, Any, ClassVar
+import uuid
 
 import torch
 
@@ -30,6 +34,10 @@ DEFAULT_COMPLETION_SLOTS = 8192
 SEGMENT_TARGET_BYTES = 4 << 30  # ~4 GiB per 4 KiB-aligned external extent shard
 SCALES_CACHE_VERSION = 2
 CANONICAL_SEGMENT_MAX_BYTES = 2 << 30  # 2 GiB whole-record cap for canonical atom and SFB segments
+MAX_CANONICAL_ATOMS_PER_EXPERT = 254  # n_cmds = atoms_per_expert + 1 <= 255 fits in uint8_t
+CANONICAL_ATOM_FORMAT = "canonical_mxfp4_atom_v2"
+CANONICAL_SFB_FORMAT = "canonical_mxfp4_sfb_v2"
+CANONICAL_DIR_FORMAT = "canonical_mxfp4_v2"
 
 DEFAULT_PREDICTOR_REPOSITORY = "local-inference-lab/hyperflare-offload-predictors"
 DEFAULT_PREDICTOR_REVISION = "1ce9d152dbce94db317fa7314e11530b0d27520d"
@@ -74,18 +82,68 @@ def _round_up(n: int, align: int) -> int:
     return ((n + align - 1) // align) * align
 
 
-def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2))
-    tmp.replace(path)
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def _write_bytes_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    _write_bytes_atomic(path, json.dumps(payload, indent=2).encode("utf-8"))
+
+
+def _save_torch_atomic(path: Path, payload: Any) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            torch.save(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        digest = _file_sha256(tmp)
+        tmp.replace(path)
+        return digest
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _safe_rel_subdir(parent: Path, name: Any) -> Path | None:
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    return parent / name
+
+
+def _has_trustworthy_checkpoint_key(checkpoint_key: str | None) -> bool:
+    return isinstance(checkpoint_key, str) and bool(checkpoint_key) and not checkpoint_key.startswith("hdr:")
+
+
+def _validate_n64_geometry(size_n: int, group_rows: int, q_cols: int, *, label: str = "N64 W4A8") -> None:
+    if type(size_n) is not int or size_n <= 0:
+        raise ValueError(f"{label}: size_n must be a positive integer, got {size_n!r}")
+    if type(group_rows) is not int or group_rows <= 0:
+        raise ValueError(f"{label}: group_rows must be a positive integer, got {group_rows!r}")
+    if type(q_cols) is not int or q_cols <= 0:
+        raise ValueError(f"{label}: q_cols must be a positive integer, got {q_cols!r}")
+    if size_n % group_rows != 0:
+        raise ValueError(f"{label}: size_n ({size_n}) must be divisible by group_rows ({group_rows})")
+    if group_rows % 32 != 0:
+        raise ValueError(f"{label}: group_rows ({group_rows}) must be a multiple of 32")
+    if q_cols % 4 != 0:
+        raise ValueError(f"{label}: q_cols ({q_cols}, K={q_cols * 8}) must be a multiple of 4 (K % 32 == 0)")
 
 
 @lru_cache(maxsize=32)
@@ -95,6 +153,7 @@ def _w4a8_n64_perm_indices(size_n: int, group_rows: int, q_cols: int) -> tuple[t
     ``forward_src_idx[dst_word] = logical_word`` matches b12x ``_qweight_to_w4a8_n64_kernel`` with
     ``row_rotation = 0``; ``inverse_dst_idx[logical_word] = dst_word`` recovers exact logical order.
     """
+    _validate_n64_geometry(size_n, group_rows, q_cols)
     expert_words = size_n * q_cols
     local = torch.arange(expert_words, dtype=torch.int64)
     group_words = group_rows * q_cols
@@ -157,7 +216,11 @@ def repack_w4a8_weight(
     group_rows: int | None = None,
 ) -> torch.Tensor:
     """Repack logical MXFP4 ``[E, size_n, size_k // 2]`` uint8 into b12x W4A8 int32 storage."""
-    if logical.dtype != torch.uint8 or tuple(logical.shape[1:]) != (size_n, size_k // 2):
+    if type(size_n) is not int or size_n <= 0:
+        raise ValueError(f"size_n must be a positive integer, got {size_n!r}")
+    if type(size_k) is not int or size_k <= 0 or size_k % 8 != 0:
+        raise ValueError(f"size_k must be a positive multiple of 8, got {size_k!r}")
+    if logical.ndim != 3 or logical.dtype != torch.uint8 or tuple(logical.shape[1:]) != (size_n, size_k // 2):
         raise ValueError(
             f"logical MXFP4 weight must be uint8 [E, {size_n}, {size_k // 2}], "
             f"got {logical.dtype} {tuple(logical.shape)}"
@@ -167,6 +230,7 @@ def repack_w4a8_weight(
     src_i32 = logical.contiguous().view(torch.int32).reshape(E, size_n, q_cols)
     if n64_repack:
         g_rows = size_n if group_rows is None else int(group_rows)
+        _validate_n64_geometry(size_n, g_rows, q_cols, label="repack_w4a8_weight")
         fwd_idx, _ = _w4a8_n64_perm_indices(size_n, g_rows, q_cols)
         if fwd_idx.device != src_i32.device:
             fwd_idx = fwd_idx.to(device=src_i32.device)
@@ -180,6 +244,8 @@ def repack_w4a8_weight(
         padded = src_i32
     elif group_rows is not None and padded_n != size_n:
         half_rows = int(group_rows)
+        if half_rows <= 0 or size_n != 2 * half_rows:
+            raise ValueError(f"gated RP tail requires size_n == 2 * group_rows, got {size_n} vs {half_rows}")
         half_pad = -(-half_rows // 128) * 128
         padded = torch.zeros((E, padded_n, padded_k_words), dtype=torch.int32, device=src_i32.device)
         padded[:, :half_rows, :q_cols].copy_(src_i32[:, :half_rows, :])
@@ -204,11 +270,23 @@ def unrepack_w4a8_weight(
     group_rows: int | None = None,
 ) -> torch.Tensor:
     """Invert b12x W4A8 repacked int32 storage back to logical ``[E, size_n, size_k // 2]`` uint8."""
+    if type(size_n) is not int or size_n <= 0:
+        raise ValueError(f"size_n must be a positive integer, got {size_n!r}")
+    if type(size_k) is not int or size_k <= 0 or size_k % 8 != 0:
+        raise ValueError(f"size_k must be a positive multiple of 8, got {size_k!r}")
+    if repacked.ndim < 2:
+        raise ValueError(f"repacked W4A8 weight must have at least 2 dims, got {tuple(repacked.shape)}")
     E = int(repacked.shape[0])
     q_cols = size_k // 8
     dst_i32 = repacked.contiguous().view(torch.int32)
     if n64_repack:
         g_rows = size_n if group_rows is None else int(group_rows)
+        _validate_n64_geometry(size_n, g_rows, q_cols, label="unrepack_w4a8_weight")
+        expected_words = E * size_n * q_cols
+        if dst_i32.numel() != expected_words:
+            raise ValueError(
+                f"N64 repacked weight word count {dst_i32.numel()} != expected {expected_words}"
+            )
         _, inv_idx = _w4a8_n64_perm_indices(size_n, g_rows, q_cols)
         if inv_idx.device != dst_i32.device:
             inv_idx = inv_idx.to(device=dst_i32.device)
@@ -217,6 +295,11 @@ def unrepack_w4a8_weight(
 
     nt = -(-size_n // 256)
     kt = -(-size_k // 128)
+    expected_words = E * nt * kt * 4096
+    if dst_i32.numel() != expected_words:
+        raise ValueError(
+            f"W4A8 RP repacked weight word count {dst_i32.numel()} != expected {expected_words}"
+        )
     logical_i32 = (
         dst_i32.reshape(E, nt, kt, 4, 8, 8, 4, 4)
         .permute(0, 1, 4, 7, 5, 2, 3, 6)
@@ -309,42 +392,67 @@ def _segment_slices_for_layer(
 
 @dataclass
 class _SegmentWriterState:
+    staging_dir: Path | None = None
     seg_idx: int = -1
     recs_in_seg: int = 0
     total_recs: int = 0
     file: Any = None
+    _hasher: Any = None
+    segment_paths: list[Path] = field(default_factory=list)
+    segment_digests: list[str] = field(default_factory=list)
+
+    def _finish_current_segment(self) -> None:
+        if self.file is not None:
+            self.file.flush()
+            os.fsync(self.file.fileno())
+            self.file.close()
+            self.file = None
+            assert self._hasher is not None
+            self.segment_digests.append(self._hasher.hexdigest())
+            self._hasher = None
 
     def write_records(
         self,
         packed_u8: torch.Tensor,
         *,
         recs_per_seg: int,
-        seg_path_fn: Callable[[int], Path],
+        seg_name_fn: Callable[[int], str],
     ) -> None:
+        assert self.staging_dir is not None
         mv = memoryview(packed_u8.contiguous().numpy())
         total = int(packed_u8.shape[0])
         written = 0
         while written < total:
             if self.file is None or self.recs_in_seg >= recs_per_seg:
-                if self.file is not None:
-                    self.file.flush()
-                    self.file.close()
+                self._finish_current_segment()
                 self.seg_idx += 1
-                seg_path = seg_path_fn(self.seg_idx)
-                seg_path.parent.mkdir(parents=True, exist_ok=True)
+                self.staging_dir.mkdir(parents=True, exist_ok=True)
+                seg_path = self.staging_dir / seg_name_fn(self.seg_idx)
                 self.file = seg_path.open("wb")
+                self._hasher = hashlib.sha256()
+                self.segment_paths.append(seg_path)
                 self.recs_in_seg = 0
             take = min(total - written, recs_per_seg - self.recs_in_seg)
-            self.file.write(mv[written : written + take])
+            chunk = mv[written : written + take]
+            self.file.write(chunk)
+            assert self._hasher is not None
+            self._hasher.update(chunk)
             self.recs_in_seg += take
             self.total_recs += take
             written += take
 
     def close(self) -> None:
+        self._finish_current_segment()
+
+    def cleanup(self) -> None:
         if self.file is not None:
-            self.file.flush()
-            self.file.close()
-            self.file = None
+            try:
+                self.file.close()
+            finally:
+                self.file = None
+                self._hasher = None
+        if self.staging_dir is not None and self.staging_dir.exists():
+            shutil.rmtree(self.staging_dir, ignore_errors=True)
 
 
 def parse_hf_weights_uri(spec: str) -> tuple[str, str, str | None] | None:
@@ -818,12 +926,25 @@ class TieredExpertExtentPacker:
 
         self.layout: ExpertSlabLayout | None = None
         self.layer_scales: list[OffloadedLayerScales] = []
+        self._gen_id = f"gen-{uuid.uuid4().hex[:16]}"
         self._reuse_existing = False
         self._canonical_mode = False
         self._atom_reuse: dict[int, bool] = {}
         self._atom_writers: dict[int, _SegmentWriterState] = {}
+        self._atom_seg_dirs: dict[int, Path] = {}
+        self._atom_old_seg_dirs: dict[int, Path] = {}
+        self._atom_generations: dict[int, str] = {}
+        self._atom_seg_sha256: dict[int, list[str]] = {}
+        self._atom_layer_sha256: dict[int, list[str]] = {}
         self._sfb_reuse = False
         self._sfb_writer = _SegmentWriterState()
+        self._sfb_seg_dir: Path | None = None
+        self._sfb_old_seg_dir: Path | None = None
+        self._sfb_generation: str | None = None
+        self._sfb_seg_sha256: list[str] = []
+        self._sfb_layer_sha256: list[str] = []
+        self._rank_old_gen_dir: Path | None = None
+        self._rank_staging_dir: Path | None = None
         self._atom_recs_per_seg = 0
         self._sfb_recs_per_seg = 0
         self._manifest_path = self.extents_dir / "extents_manifest.json"
@@ -850,11 +971,6 @@ class TieredExpertExtentPacker:
     def segment_names(self) -> tuple[str, ...]:
         """Canonical payload names aligned with finalized segment paths, or empty in legacy mode."""
         return tuple(self._seg_names)
-
-    @property
-    def resident_layer_weights(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Resident ``(w13_rp, w2_rp)`` tensor pairs for every attached resident MoE layer."""
-        return [(prepared._impl.w1_fp4, prepared._impl.w2_fp4) for prepared, _, _ in self._resident_layers]
 
     def resident_zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Return ``(address, nbytes)`` ranges covering all attached resident MoE weight/scale buffers."""
@@ -931,13 +1047,14 @@ class TieredExpertExtentPacker:
         return self.canonical_dir / f"atom_{atom_idx:02d}.manifest.json"
 
     def _canonical_atom_seg_path(self, atom_idx: int, seg_idx: int) -> Path:
-        return self.canonical_dir / f"atom_{atom_idx:02d}_seg_{seg_idx:03d}.bin"
+        return self._atom_seg_dirs[atom_idx] / f"atom_{atom_idx:02d}_seg_{seg_idx:03d}.bin"
 
     def _sfb_manifest_path(self) -> Path:
         return self.sfb_dir / "sfb.manifest.json"
 
     def _sfb_seg_path(self, seg_idx: int) -> Path:
-        return self.sfb_dir / f"sfb_seg_{seg_idx:03d}.bin"
+        assert self._sfb_seg_dir is not None
+        return self._sfb_seg_dir / f"sfb_seg_{seg_idx:03d}.bin"
 
     def _expected_segment_record_counts(self, recs_per_seg: int) -> list[int]:
         total = self.config.num_layers * self.config.num_experts
@@ -957,10 +1074,22 @@ class TieredExpertExtentPacker:
             meta = json.loads(manifest_path.read_text())
         except Exception:
             return False
+        old_dir = _safe_rel_subdir(self.canonical_dir, meta.get("segments_dir"))
+        if old_dir is not None:
+            self._atom_old_seg_dirs[atom_idx] = old_dir
+        if not _has_trustworthy_checkpoint_key(self.config.checkpoint_key):
+            return False
         expected_counts = self._expected_segment_record_counts(recs_per_seg)
         expected_names = [f"atom_{atom_idx:02d}_seg_{k:03d}.bin" for k in range(len(expected_counts))]
+        seg_digests = meta.get("segment_sha256")
+        layer_digests = meta.get("layer_sha256")
+        generation = meta.get("generation")
         if (
-            meta.get("format") != "canonical_mxfp4_atom_v1"
+            meta.get("format") != CANONICAL_ATOM_FORMAT
+            or not isinstance(generation, str)
+            or not generation
+            or old_dir is None
+            or not old_dir.is_dir()
             or meta.get("model_tag") != self.config.model_tag
             or meta.get("checkpoint_key") != self.config.checkpoint_key
             or meta.get("atom_index") != atom_idx
@@ -972,12 +1101,30 @@ class TieredExpertExtentPacker:
             or meta.get("atom_bytes") != layout.atom_bytes
             or meta.get("records_per_segment") != recs_per_seg
             or meta.get("segments") != expected_names
+            or not isinstance(seg_digests, list)
+            or len(seg_digests) != len(expected_names)
+            or not all(isinstance(d, str) and len(d) == 64 for d in seg_digests)
+            or not isinstance(layer_digests, list)
+            or len(layer_digests) != self.config.num_layers
+            or not all(isinstance(d, str) and len(d) == 64 for d in layer_digests)
         ):
             return False
-        for k, rec_count in enumerate(expected_counts):
-            seg_path = self._canonical_atom_seg_path(atom_idx, k)
-            if not seg_path.exists() or seg_path.stat().st_size != rec_count * layout.atom_bytes:
+        for k, (name, rec_count, expected_sha) in enumerate(
+            zip(expected_names, expected_counts, seg_digests, strict=True)
+        ):
+            seg_path = old_dir / name
+            if not seg_path.is_file() or seg_path.stat().st_size != rec_count * layout.atom_bytes:
                 return False
+            actual_sha = _file_sha256(seg_path)
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"existing canonical atom segment {seg_path} failed SHA-256 verification "
+                    f"(corrupted or does not match resident weights); use a fresh --offload-extents-dir"
+                )
+        self._atom_seg_dirs[atom_idx] = old_dir
+        self._atom_generations[atom_idx] = generation
+        self._atom_seg_sha256[atom_idx] = list(seg_digests)
+        self._atom_layer_sha256[atom_idx] = list(layer_digests)
         return True
 
     def _check_existing_sfb(self, layout: ExpertSlabLayout, recs_per_seg: int) -> bool:
@@ -988,10 +1135,22 @@ class TieredExpertExtentPacker:
             meta = json.loads(manifest_path.read_text())
         except Exception:
             return False
+        old_dir = _safe_rel_subdir(self.sfb_dir, meta.get("segments_dir"))
+        if old_dir is not None:
+            self._sfb_old_seg_dir = old_dir
+        if not _has_trustworthy_checkpoint_key(self.config.checkpoint_key):
+            return False
         expected_counts = self._expected_segment_record_counts(recs_per_seg)
         expected_names = [f"sfb_seg_{k:03d}.bin" for k in range(len(expected_counts))]
+        seg_digests = meta.get("segment_sha256")
+        layer_digests = meta.get("layer_sha256")
+        generation = meta.get("generation")
         if (
-            meta.get("format") != "canonical_mxfp4_sfb_v1"
+            meta.get("format") != CANONICAL_SFB_FORMAT
+            or not isinstance(generation, str)
+            or not generation
+            or old_dir is None
+            or not old_dir.is_dir()
             or meta.get("model_tag") != self.config.model_tag
             or meta.get("checkpoint_key") != self.config.checkpoint_key
             or meta.get("world_size") != self.config.world_size
@@ -1007,42 +1166,130 @@ class TieredExpertExtentPacker:
             or meta.get("n64_repack") != layout.n64_repack
             or meta.get("records_per_segment") != recs_per_seg
             or meta.get("segments") != expected_names
+            or not isinstance(seg_digests, list)
+            or len(seg_digests) != len(expected_names)
+            or not all(isinstance(d, str) and len(d) == 64 for d in seg_digests)
+            or not isinstance(layer_digests, list)
+            or len(layer_digests) != self.config.num_layers
+            or not all(isinstance(d, str) and len(d) == 64 for d in layer_digests)
         ):
             return False
-        for k, rec_count in enumerate(expected_counts):
-            seg_path = self._sfb_seg_path(k)
-            if not seg_path.exists() or seg_path.stat().st_size != rec_count * layout.sfb_aligned_bytes:
+        for k, (name, rec_count, expected_sha) in enumerate(
+            zip(expected_names, expected_counts, seg_digests, strict=True)
+        ):
+            seg_path = old_dir / name
+            if not seg_path.is_file() or seg_path.stat().st_size != rec_count * layout.sfb_aligned_bytes:
                 return False
+            actual_sha = _file_sha256(seg_path)
+            if actual_sha != expected_sha:
+                raise ValueError(
+                    f"existing canonical SFB segment {seg_path} failed SHA-256 verification "
+                    f"(corrupted or does not match resident scales); use a fresh --offload-extents-dir"
+                )
+        self._sfb_seg_dir = old_dir
+        self._sfb_generation = generation
+        self._sfb_seg_sha256 = list(seg_digests)
+        self._sfb_layer_sha256 = list(layer_digests)
         return True
 
     def _check_existing_canonical_dir(self, layout: ExpertSlabLayout) -> bool:
-        if not (self._manifest_path.exists() and self._dir_path.exists()):
+        if not self._manifest_path.exists():
             return False
         try:
             meta = json.loads(self._manifest_path.read_text())
         except Exception:
             return False
+        old_gen_dir = _safe_rel_subdir(self.extents_dir, meta.get("generation_dir"))
+        if old_gen_dir is not None:
+            self._rank_old_gen_dir = old_gen_dir
+        if not _has_trustworthy_checkpoint_key(self.config.checkpoint_key):
+            return False
+        generation = meta.get("generation")
+        if (
+            meta.get("format") != CANONICAL_DIR_FORMAT
+            or not isinstance(generation, str)
+            or not generation
+            or old_gen_dir is None
+            or not old_gen_dir.is_dir()
+            or meta.get("checkpoint_key") != self.config.checkpoint_key
+            or meta.get("num_layers") != self.config.num_layers
+            or meta.get("num_experts") != self.config.num_experts
+            or meta.get("intermediate_size") != self.config.intermediate_size
+            or meta.get("rank") != self.config.rank
+            or meta.get("world_size") != self.config.world_size
+            or meta.get("lcm_shards") != layout.lcm_shards
+            or meta.get("atoms_per_expert") != layout.atoms_per_expert
+            or meta.get("atom_bytes") != layout.atom_bytes
+            or meta.get("sfb_aligned_bytes") != layout.sfb_aligned_bytes
+            or meta.get("slab_bytes") != layout.slab_bytes
+            or meta.get("b_w1") != layout.b_w1
+            or meta.get("b_w2") != layout.b_w2
+            or meta.get("b_w1s") != layout.b_w1s
+            or meta.get("b_w2s") != layout.b_w2s
+            or meta.get("a4_prefill_scales") is not layout.template_a4_prefill_scales
+            or meta.get("scales_version") != SCALES_CACHE_VERSION
+        ):
+            return False
+
+        my_atoms = tuple(range(layout.first_atom, layout.first_atom + layout.atoms_per_expert))
+        expected_atom_gens = {str(c): self._atom_generations.get(c) for c in my_atoms}
+        expected_atom_shas = {str(c): self._atom_seg_sha256.get(c) for c in my_atoms}
+        if (
+            meta.get("atom_generations") != expected_atom_gens
+            or meta.get("atom_segment_sha256") != expected_atom_shas
+            or meta.get("sfb_generation") != self._sfb_generation
+            or meta.get("sfb_segment_sha256") != self._sfb_seg_sha256
+        ):
+            return False
+
+        dir_path = old_gen_dir / "directory.bin"
         expected_dir_bytes = (
             self.config.num_layers * self.config.num_experts * (layout.atoms_per_expert + 1) * 24
         )
-        return (
-            meta.get("format") == "canonical_mxfp4_v1"
-            and meta.get("num_layers") == self.config.num_layers
-            and meta.get("num_experts") == self.config.num_experts
-            and meta.get("intermediate_size") == self.config.intermediate_size
-            and meta.get("rank") == self.config.rank
-            and meta.get("world_size") == self.config.world_size
-            and meta.get("lcm_shards") == layout.lcm_shards
-            and meta.get("atoms_per_expert") == layout.atoms_per_expert
-            and meta.get("atom_bytes") == layout.atom_bytes
-            and meta.get("sfb_aligned_bytes") == layout.sfb_aligned_bytes
-            and meta.get("slab_bytes") == layout.slab_bytes
-            and meta.get("b_w1") == layout.b_w1
-            and meta.get("b_w2") == layout.b_w2
-            and meta.get("b_w1s") == layout.b_w1s
-            and meta.get("b_w2s") == layout.b_w2s
-            and self._dir_path.stat().st_size == expected_dir_bytes
-        )
+        dir_sha = meta.get("dir_sha256")
+        if (
+            not dir_path.is_file()
+            or dir_path.stat().st_size != expected_dir_bytes
+            or not isinstance(dir_sha, str)
+            or len(dir_sha) != 64
+        ):
+            return False
+        if _file_sha256(dir_path) != dir_sha:
+            raise ValueError(
+                f"existing canonical extent directory {dir_path} failed SHA-256 verification; "
+                "use a fresh --offload-extents-dir"
+            )
+
+        scales_sha = meta.get("scales_sha256")
+        if isinstance(scales_sha, str) and len(scales_sha) == 64:
+            scales_path = old_gen_dir / "layer_scales.pt"
+            if not scales_path.is_file():
+                return False
+            if _file_sha256(scales_path) != scales_sha:
+                raise ValueError(
+                    f"existing canonical layer scales {scales_path} failed SHA-256 verification; "
+                    "use a fresh --offload-extents-dir"
+                )
+            try:
+                loaded = torch.load(scales_path, map_location="cpu", weights_only=True)
+            except Exception as exc:
+                raise ValueError(f"existing canonical layer scales {scales_path} could not be loaded") from exc
+            if (
+                isinstance(loaded, dict)
+                and loaded.get("version") == SCALES_CACHE_VERSION
+                and loaded.get("generation") == generation
+                and loaded.get("checkpoint_key") == self.config.checkpoint_key
+                and loaded.get("a4_prefill_scales") is layout.template_a4_prefill_scales
+                and loaded.get("num_experts") == self.config.num_experts
+                and isinstance(loaded.get("layers"), list)
+                and len(loaded["layers"]) == self.config.num_layers
+            ):
+                self._cached_scales_cpu = loaded["layers"]
+            else:
+                return False
+
+        self._dir_path = dir_path
+        return True
 
     def _init_canonical_layout(
         self,
@@ -1058,10 +1305,16 @@ class TieredExpertExtentPacker:
         b_w1s: int,
         b_w2s: int,
         rep_spec: _RepresentationSpec | None,
+        template_a4_prefill_scales: bool = False,
     ) -> ExpertSlabLayout:
         assert self.lcm_shards is not None and self.lcm_shards > 1
         M = self.lcm_shards
         C = M // self.config.world_size
+        if C > MAX_CANONICAL_ATOMS_PER_EXPERT:
+            raise ValueError(
+                f"canonical MXFP4 atoms_per_expert ({C}) exceeds maximum supported count "
+                f"{MAX_CANONICAL_ATOMS_PER_EXPERT} (transfer group width fits in uint8)"
+            )
         first_atom = self.config.rank * C
         H = self.config.hidden_size
         I_local = self.config.intermediate_size
@@ -1091,6 +1344,9 @@ class TieredExpertExtentPacker:
         sfb_aligned_bytes = _round_up(b_w1s + b_w2s, ALIGN_4K)
         slab_bytes = C * atom_bytes + sfb_aligned_bytes
         n64_repack = bool(getattr(impl.representation.value, "n64_repack", False))
+        if n64_repack:
+            _validate_n64_geometry(2 * I_local, I_local, H // 8, label="canonical N64 w13")
+            _validate_n64_geometry(H, H, I_local // 8, label="canonical N64 w2")
 
         layout = ExpertSlabLayout(
             b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
@@ -1099,6 +1355,7 @@ class TieredExpertExtentPacker:
             w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
             template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
             template_rep_spec=rep_spec,
+            template_a4_prefill_scales=template_a4_prefill_scales,
             atoms_per_expert=C,
             atom_bytes=atom_bytes,
             sfb_aligned_bytes=sfb_aligned_bytes,
@@ -1116,16 +1373,21 @@ class TieredExpertExtentPacker:
             for c in my_atoms
         }
         self._atom_writers = {
-            c: _SegmentWriterState()
+            c: _SegmentWriterState(staging_dir=self.canonical_dir / f".staging_{self._gen_id}_atom_{c:02d}")
             for c in my_atoms
             if not self._atom_reuse[c]
         }
+        for c in self._atom_writers:
+            self._atom_layer_sha256[c] = []
         self._sfb_reuse = self._check_existing_sfb(layout, self._sfb_recs_per_seg)
-        self._load_cached_scales_if_present()
+        if not self._sfb_reuse:
+            self._sfb_writer = _SegmentWriterState(staging_dir=self.sfb_dir / f".staging_{self._gen_id}_sfb")
+            self._sfb_layer_sha256 = []
+        dir_reuse = self._check_existing_canonical_dir(layout)
         self._reuse_existing = (
             all(self._atom_reuse.values())
             and self._sfb_reuse
-            and self._check_existing_canonical_dir(layout)
+            and dir_reuse
         )
         return layout
 
@@ -1165,6 +1427,7 @@ class TieredExpertExtentPacker:
         *,
         logical_loader: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None,
         verify_existing: bool,
+        allow_logical_loader_for_verify: bool = True,
     ) -> None:
         assert self.layout is not None
         layout = self.layout
@@ -1180,9 +1443,12 @@ class TieredExpertExtentPacker:
         atom_bytes = layout.atom_bytes
 
         atoms_to_write = [c for c in my_atoms if not self._atom_reuse[c]]
+        reused_atoms = [c for c in my_atoms if self._atom_reuse[c]] if verify_existing else []
         cached_logical: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        if atoms_to_write:
-            if logical_loader is not None:
+        if atoms_to_write or reused_atoms:
+            use_loader = logical_loader is not None and (bool(atoms_to_write) or allow_logical_loader_for_verify)
+            if use_loader:
+                assert logical_loader is not None
                 with temporary_expert_loading():
                     raw_logical = logical_loader()
                 cached_logical = self._validate_logical_tensors(raw_logical, num_experts=E)
@@ -1194,6 +1460,8 @@ class TieredExpertExtentPacker:
                     )
                     cached_logical = (w3_u8.cpu(), w1_u8.cpu(), w2_u8.cpu())
                     del w3_u8, w1_u8, w2_u8
+
+        if cached_logical is not None:
             w3_cpu, w1_cpu, w2_cpu = cached_logical
             for c in atoms_to_write:
                 j = c - first_atom
@@ -1207,106 +1475,54 @@ class TieredExpertExtentPacker:
                 atom_packed[:, 2 * b_half_atom : atom_bytes].copy_(
                     w2_cpu[:, :, j * (I_atom // 2) : (j + 1) * (I_atom // 2)].contiguous().reshape(E, b_w2_atom)
                 )
+                self._atom_layer_sha256[c].append(hashlib.sha256(memoryview(atom_packed.numpy())).hexdigest())
                 self._atom_writers[c].write_records(
                     atom_packed,
                     recs_per_seg=self._atom_recs_per_seg,
-                    seg_path_fn=lambda k, c=c: self._canonical_atom_seg_path(c, k),
+                    seg_name_fn=lambda k, c=c: f"atom_{c:02d}_seg_{k:03d}.bin",
                 )
 
-        if verify_existing:
-            reused_atoms = [c for c in my_atoms if self._atom_reuse[c]]
-            check_experts = (0, E - 1) if E > 1 else (0,)
-            if reused_atoms:
-                if cached_logical is not None:
-                    w3_chk = cached_logical[0][list(check_experts)]
-                    w1_chk = cached_logical[1][list(check_experts)]
-                    w2_chk = cached_logical[2][list(check_experts)]
-                elif logical_loader is not None:
-                    with temporary_expert_loading():
-                        raw_logical = logical_loader()
-                    w3_all, w1_all, w2_all = self._validate_logical_tensors(raw_logical, num_experts=E)
-                    del raw_logical
-                    w3_chk = w3_all[list(check_experts)]
-                    w1_chk = w1_all[list(check_experts)]
-                    w2_chk = w2_all[list(check_experts)]
-                else:
-                    with temporary_expert_loading():
-                        idx_t = torch.tensor(check_experts, dtype=torch.long, device=w1.device)
-                        w3_c, w1_c, w2_c = unrepack_w4a8_to_logical(
-                            w1.index_select(0, idx_t),
-                            w2.index_select(0, idx_t),
-                            hidden_size=H,
-                            intermediate_size=I_local,
-                            n64_repack=layout.n64_repack,
-                        )
-                        w3_chk, w1_chk, w2_chk = w3_c.cpu(), w1_c.cpu(), w2_c.cpu()
-                        del idx_t, w3_c, w1_c, w2_c
-                for c in reused_atoms:
-                    j = c - first_atom
-                    for pos, e in enumerate(check_experts):
-                        global_rec = layer_idx * E + e
-                        seg_k = global_rec // self._atom_recs_per_seg
-                        rel_off = (global_rec % self._atom_recs_per_seg) * atom_bytes
-                        seg_path = self._canonical_atom_seg_path(c, seg_k)
-                        with seg_path.open("rb") as sf:
-                            sf.seek(rel_off)
-                            disk_atom = sf.read(atom_bytes)
-                        if len(disk_atom) != atom_bytes:
-                            raise ValueError(
-                                f"existing canonical atom segment {seg_path} truncated at layer {layer_idx} expert {e}"
-                            )
-                        expected = torch.empty((atom_bytes,), dtype=torch.uint8)
-                        expected[0:b_half_atom].copy_(
-                            w3_chk[pos, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(-1)
-                        )
-                        expected[b_half_atom : 2 * b_half_atom].copy_(
-                            w1_chk[pos, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(-1)
-                        )
-                        expected[2 * b_half_atom : atom_bytes].copy_(
-                            w2_chk[pos, :, j * (I_atom // 2) : (j + 1) * (I_atom // 2)].contiguous().reshape(-1)
-                        )
-                        if bytes(expected.numpy()) != disk_atom:
-                            raise ValueError(
-                                f"existing canonical atom segment {seg_path} does not match resident weights at "
-                                f"layer {layer_idx} expert {e}; use a fresh --offload-extents-dir"
-                            )
+            # Verify every expert in the layer (not just endpoints) against the persisted layer digest.
+            for c in reused_atoms:
+                j = c - first_atom
+                atom_packed = torch.empty((E, atom_bytes), dtype=torch.uint8)
+                atom_packed[:, 0:b_half_atom].copy_(
+                    w3_cpu[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(E, b_half_atom)
+                )
+                atom_packed[:, b_half_atom : 2 * b_half_atom].copy_(
+                    w1_cpu[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(E, b_half_atom)
+                )
+                atom_packed[:, 2 * b_half_atom : atom_bytes].copy_(
+                    w2_cpu[:, :, j * (I_atom // 2) : (j + 1) * (I_atom // 2)].contiguous().reshape(E, b_w2_atom)
+                )
+                actual_layer_sha = hashlib.sha256(memoryview(atom_packed.numpy())).hexdigest()
+                if actual_layer_sha != self._atom_layer_sha256[c][layer_idx]:
+                    raise ValueError(
+                        f"existing canonical atom {c} does not match resident weights at "
+                        f"layer {layer_idx}; use a fresh --offload-extents-dir"
+                    )
 
         b_w1s, b_w2s = layout.b_w1s, layout.b_w2s
         sfb_aligned = layout.sfb_aligned_bytes
-        if not self._sfb_reuse:
+        if not self._sfb_reuse or verify_existing:
             w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
             w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
             sfb_packed = torch.zeros((E, sfb_aligned), dtype=torch.uint8)
             sfb_packed[:, 0:b_w1s].copy_(w1s_cpu)
             sfb_packed[:, b_w1s : b_w1s + b_w2s].copy_(w2s_cpu)
-            self._sfb_writer.write_records(
-                sfb_packed,
-                recs_per_seg=self._sfb_recs_per_seg,
-                seg_path_fn=self._sfb_seg_path,
-            )
-        elif verify_existing:
-            check_experts = (0, E - 1) if E > 1 else (0,)
-            sfb_raw = b_w1s + b_w2s
-            for e in check_experts:
-                global_rec = layer_idx * E + e
-                seg_k = global_rec // self._sfb_recs_per_seg
-                rel_off = (global_rec % self._sfb_recs_per_seg) * sfb_aligned
-                seg_path = self._sfb_seg_path(seg_k)
-                with seg_path.open("rb") as sf:
-                    sf.seek(rel_off)
-                    disk_sfb = sf.read(sfb_raw)
-                if len(disk_sfb) != sfb_raw:
-                    raise ValueError(
-                        f"existing SFB segment {seg_path} truncated at layer {layer_idx} expert {e}"
-                    )
-                expected_sfb = torch.empty((sfb_raw,), dtype=torch.uint8)
-                expected_sfb[0:b_w1s].copy_(w1s[e].reshape(-1).view(torch.uint8).cpu())
-                expected_sfb[b_w1s:sfb_raw].copy_(w2s[e].reshape(-1).view(torch.uint8).cpu())
-                if bytes(expected_sfb.numpy()) != disk_sfb:
-                    raise ValueError(
-                        f"existing SFB segment {seg_path} does not match resident scales at "
-                        f"layer {layer_idx} expert {e}; use a fresh --offload-extents-dir"
-                    )
+            layer_sfb_sha = hashlib.sha256(memoryview(sfb_packed.numpy())).hexdigest()
+            if not self._sfb_reuse:
+                self._sfb_layer_sha256.append(layer_sfb_sha)
+                self._sfb_writer.write_records(
+                    sfb_packed,
+                    recs_per_seg=self._sfb_recs_per_seg,
+                    seg_name_fn=lambda k: f"sfb_seg_{k:03d}.bin",
+                )
+            elif layer_sfb_sha != self._sfb_layer_sha256[layer_idx]:
+                raise ValueError(
+                    f"existing canonical SFB segment does not match resident scales at "
+                    f"layer {layer_idx}; use a fresh --offload-extents-dir"
+                )
 
     def can_reuse_cached_scales(self, layer_idx: int) -> bool:
         """Return True when segments and layer scales are already verified on disk (layer_idx >= 1)."""
@@ -1474,6 +1690,7 @@ class TieredExpertExtentPacker:
                 self.layout = self._init_canonical_layout(
                     prepared=prepared, impl=impl, w1=w1, w2=w2, w1s=w1s, w2s=w2s,
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, rep_spec=rep_spec,
+                    template_a4_prefill_scales=layer_a4_prefill_scales,
                 )
             else:
                 self.layout = ExpertSlabLayout(
@@ -1516,18 +1733,34 @@ class TieredExpertExtentPacker:
         for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
             record_numeric_tensor(t)
         self.layer_scales.append(scales)
+        live_scales_cpu = {
+            "a1_gscale": scales.a1_gscale.detach().cpu(),
+            "w1_alphas": scales.w1_alphas.detach().cpu(),
+            "a2_gscale": scales.a2_gscale.detach().cpu(),
+            "w2_alphas": scales.w2_alphas.detach().cpu(),
+        }
+        if self._canonical_mode and layer_idx == 0 and self._cached_scales_cpu is not None:
+            cached0 = self._cached_scales_cpu[0]
+            if any(
+                not torch.equal(
+                    live_scales_cpu[key],
+                    _normalize_expert_scale_cpu(cached0[key], num_experts=E, name=key),
+                )
+                for key in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas")
+            ):
+                # Layer 0 per-expert scales changed; reject cached scales and rebuild this rank generation.
+                self._cached_scales_cpu = None
+                self._reuse_existing = False
         if not self._reuse_existing or self._cached_scales_cpu is None:
-            self._scales_to_save.append({
-                "a1_gscale": scales.a1_gscale.detach().cpu(),
-                "w1_alphas": scales.w1_alphas.detach().cpu(),
-                "a2_gscale": scales.a2_gscale.detach().cpu(),
-                "w2_alphas": scales.w2_alphas.detach().cpu(),
-            })
+            self._scales_to_save.append(live_scales_cpu)
 
         if self._canonical_mode:
-            if not self._reuse_existing:
+            if layer_idx == 0 or not self._reuse_existing:
                 self._pack_canonical_layer(
-                    layer_idx, w1, w2, w1s, w2s, logical_loader=logical_loader, verify_existing=False,
+                    layer_idx, w1, w2, w1s, w2s,
+                    logical_loader=logical_loader,
+                    verify_existing=True,
+                    allow_logical_loader_for_verify=False,
                 )
         elif not self._reuse_existing:
             if self._cur_seg_file is None or (self._cur_seg_offset + E * slab_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0):
@@ -1605,6 +1838,7 @@ class TieredExpertExtentPacker:
                 self.layout = self._init_canonical_layout(
                     prepared=prepared, impl=impl, w1=w1, w2=w2, w1s=w1s, w2s=w2s,
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, rep_spec=None,
+                    template_a4_prefill_scales=layer_a4_prefill_scales,
                 )
             else:
                 self.layout = ExpertSlabLayout(
@@ -1631,13 +1865,25 @@ class TieredExpertExtentPacker:
                 f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
             )
 
-        if not self._reuse_existing or self._cached_scales_cpu is None:
-            self._scales_to_save.append({
-                "a1_gscale": _normalize_expert_scale_cpu(impl.a1_gscale, num_experts=E, name="a1_gscale"),
-                "w1_alphas": _normalize_expert_scale_cpu(impl.w1_alphas, num_experts=E, name="w1_alphas"),
-                "a2_gscale": _normalize_expert_scale_cpu(impl.a2_gscale, num_experts=E, name="a2_gscale"),
-                "w2_alphas": _normalize_expert_scale_cpu(impl.w2_alphas, num_experts=E, name="w2_alphas"),
-            })
+        live_scales_cpu = {
+            "a1_gscale": _normalize_expert_scale_cpu(impl.a1_gscale, num_experts=E, name="a1_gscale"),
+            "w1_alphas": _normalize_expert_scale_cpu(impl.w1_alphas, num_experts=E, name="w1_alphas"),
+            "a2_gscale": _normalize_expert_scale_cpu(impl.a2_gscale, num_experts=E, name="a2_gscale"),
+            "w2_alphas": _normalize_expert_scale_cpu(impl.w2_alphas, num_experts=E, name="w2_alphas"),
+        }
+        if self._canonical_mode and self._cached_scales_cpu is not None:
+            cached_l = self._cached_scales_cpu[layer_idx]
+            if any(
+                not torch.equal(
+                    live_scales_cpu[key],
+                    _normalize_expert_scale_cpu(cached_l[key], num_experts=E, name=key),
+                )
+                for key in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas")
+            ):
+                self._cached_scales_cpu = None
+                self._reuse_existing = False
+        if self._canonical_mode or not self._reuse_existing or self._cached_scales_cpu is None:
+            self._scales_to_save.append(live_scales_cpu)
 
         if self._canonical_mode:
             self._pack_canonical_layer(
@@ -1662,25 +1908,27 @@ class TieredExpertExtentPacker:
                         f"existing slab directory at layer {layer_idx} expert {e} is not contiguous in segment {seg_idx}"
                     )
             seg_path = self._seg_paths[seg_idx]
-            check_experts = (0, E - 1) if E > 1 else (0,)
             with seg_path.open("rb") as sf:
-                for e in check_experts:
-                    sf.seek(base_offset + e * slab_bytes)
-                    disk_slab = sf.read(raw_total)
-                    if len(disk_slab) != raw_total:
-                        raise ValueError(
-                            f"existing slab segment {seg_path} truncated at layer {layer_idx} expert {e}"
-                        )
-                    expected = torch.empty((raw_total,), dtype=torch.uint8)
-                    expected[0:b_w1].copy_(w1[e].reshape(-1).view(torch.uint8).cpu())
-                    expected[b_w1 : b_w1 + b_w2].copy_(w2[e].reshape(-1).view(torch.uint8).cpu())
-                    expected[b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s[e].reshape(-1).view(torch.uint8).cpu())
-                    expected[b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s[e].reshape(-1).view(torch.uint8).cpu())
-                    if bytes(expected.numpy()) != disk_slab:
-                        raise ValueError(
-                            f"existing slab segment {seg_path} does not match resident weights at "
-                            f"layer {layer_idx} expert {e}; use a fresh --offload-extents-dir"
-                        )
+                sf.seek(base_offset)
+                disk_layer = sf.read(E * slab_bytes)
+            if len(disk_layer) != E * slab_bytes:
+                raise ValueError(
+                    f"existing slab segment {seg_path} truncated at layer {layer_idx}"
+                )
+            w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
+            w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
+            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+            expected_layer = torch.zeros((E, slab_bytes), dtype=torch.uint8)
+            expected_layer[:, 0:b_w1].copy_(w1_cpu)
+            expected_layer[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
+            expected_layer[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+            expected_layer[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+            if bytes(expected_layer.numpy()) != disk_layer:
+                raise ValueError(
+                    f"existing slab segment {seg_path} does not match resident weights at "
+                    f"layer {layer_idx}; use a fresh --offload-extents-dir"
+                )
         else:
             if (
                 self._cur_seg_file is None
@@ -1931,75 +2179,58 @@ class TieredExpertExtentPacker:
         num_atom_segs = len(atom_counts)
         num_sfb_segs = len(sfb_counts)
 
+        # 1. Close and verify all newly written canonical atom and SFB writers before publishing anything.
+        pending_atom_pubs: list[tuple[int, Path, str, Path]] = []
         for c in my_atoms:
             if not self._atom_reuse[c]:
                 writer = self._atom_writers[c]
                 writer.close()
-                if writer.total_recs != total_recs:
+                if writer.total_recs != total_recs or len(writer.segment_digests) != num_atom_segs:
                     raise RuntimeError(
-                        f"canonical atom {c} wrote {writer.total_recs} records, expected {total_recs}"
+                        f"canonical atom {c} wrote {writer.total_recs} records across "
+                        f"{len(writer.segment_digests)} segments, expected {total_recs} across {num_atom_segs}"
                     )
-                _write_json_atomic(
-                    self._canonical_atom_manifest_path(c),
-                    {
-                        "format": "canonical_mxfp4_atom_v1",
-                        "model_tag": self.config.model_tag,
-                        "checkpoint_key": self.config.checkpoint_key,
-                        "atom_index": c,
-                        "lcm_shards": layout.lcm_shards,
-                        "num_layers": L,
-                        "num_experts": E,
-                        "hidden_size": self.config.hidden_size,
-                        "i_atom": layout.i_atom,
-                        "atom_bytes": layout.atom_bytes,
-                        "records_per_segment": self._atom_recs_per_seg,
-                        "segments": [f"atom_{c:02d}_seg_{k:03d}.bin" for k in range(num_atom_segs)],
-                    },
-                )
+                if len(self._atom_layer_sha256[c]) != L:
+                    raise RuntimeError(
+                        f"canonical atom {c} recorded {len(self._atom_layer_sha256[c])} layer digests, expected {L}"
+                    )
+                assert writer.staging_dir is not None
+                for k, rec_count in enumerate(atom_counts):
+                    staged_seg = writer.staging_dir / f"atom_{c:02d}_seg_{k:03d}.bin"
+                    if not staged_seg.is_file() or staged_seg.stat().st_size != rec_count * layout.atom_bytes:
+                        raise RuntimeError(f"staged canonical atom segment {staged_seg} has unexpected size")
+                pub_dir_name = f"atom_{c:02d}_{self._gen_id}"
+                pending_atom_pubs.append((c, writer.staging_dir, pub_dir_name, self.canonical_dir / pub_dir_name))
 
+        pending_sfb_pub: tuple[Path, str, Path] | None = None
         if not self._sfb_reuse:
             self._sfb_writer.close()
-            if self._sfb_writer.total_recs != total_recs:
+            if self._sfb_writer.total_recs != total_recs or len(self._sfb_writer.segment_digests) != num_sfb_segs:
                 raise RuntimeError(
-                    f"canonical SFB wrote {self._sfb_writer.total_recs} records, expected {total_recs}"
+                    f"canonical SFB wrote {self._sfb_writer.total_recs} records across "
+                    f"{len(self._sfb_writer.segment_digests)} segments, expected {total_recs} across {num_sfb_segs}"
                 )
-            _write_json_atomic(
-                self._sfb_manifest_path(),
-                {
-                    "format": "canonical_mxfp4_sfb_v1",
-                    "model_tag": self.config.model_tag,
-                    "checkpoint_key": self.config.checkpoint_key,
-                    "world_size": self.config.world_size,
-                    "rank": self.config.rank,
-                    "lcm_shards": layout.lcm_shards,
-                    "num_layers": L,
-                    "num_experts": E,
-                    "hidden_size": self.config.hidden_size,
-                    "intermediate_size": self.config.intermediate_size,
-                    "b_w1s": layout.b_w1s,
-                    "b_w2s": layout.b_w2s,
-                    "sfb_aligned_bytes": layout.sfb_aligned_bytes,
-                    "n64_repack": layout.n64_repack,
-                    "records_per_segment": self._sfb_recs_per_seg,
-                    "segments": [f"sfb_seg_{k:03d}.bin" for k in range(num_sfb_segs)],
-                },
-            )
+            if len(self._sfb_layer_sha256) != L:
+                raise RuntimeError(
+                    f"canonical SFB recorded {len(self._sfb_layer_sha256)} layer digests, expected {L}"
+                )
+            assert self._sfb_writer.staging_dir is not None
+            for k, rec_count in enumerate(sfb_counts):
+                staged_seg = self._sfb_writer.staging_dir / f"sfb_seg_{k:03d}.bin"
+                if not staged_seg.is_file() or staged_seg.stat().st_size != rec_count * layout.sfb_aligned_bytes:
+                    raise RuntimeError(f"staged canonical SFB segment {staged_seg} has unexpected size")
+            pub_sfb_name = f"sfb_{self._gen_id}"
+            pending_sfb_pub = (self._sfb_writer.staging_dir, pub_sfb_name, self.sfb_dir / pub_sfb_name)
 
-        seg_paths: list[Path] = []
-        seg_names: list[str] = []
-        for c in my_atoms:
-            for k in range(num_atom_segs):
-                seg_paths.append(self._canonical_atom_seg_path(c, k))
-                seg_names.append(f"shard-{c:02d}/extents-experts-seg-{k:03d}")
-        for k in range(num_sfb_segs):
-            seg_paths.append(self._sfb_seg_path(k))
-            seg_names.append(
-                f"tp{self.config.world_size}/rank-{self.config.rank}/extents-experts-sfb-{k:03d}"
-            )
-        self._seg_paths = seg_paths
-        self._seg_names = seg_names
-
-        if not self._reuse_existing:
+        # 2. Build and stage directory.bin + layer_scales.pt into an isolated rank staging directory
+        #    before replacing any live manifest so an error leaves every previous generation untouched.
+        need_rank_publish = (not self._reuse_existing) or (
+            len(self._scales_to_save) == L and self._cached_scales_cpu is None
+        )
+        rank_staging_dir: Path | None = None
+        dir_sha: str | None = None
+        scales_sha: str | None = None
+        if need_rank_publish:
             dir_buf = bytearray(total_recs * (C + 1) * 24)
             pos = 0
             atom_bytes = layout.atom_bytes
@@ -2015,11 +2246,127 @@ class TieredExpertExtentPacker:
                 s_off = (idx % self._sfb_recs_per_seg) * sfb_bytes
                 struct.pack_into("<IIQQ", dir_buf, pos, sfb_seg_base + sk, 0, s_off, sfb_bytes)
                 pos += 24
-            _write_bytes_atomic(self._dir_path, bytes(dir_buf))
+            dir_bytes = bytes(dir_buf)
+            dir_sha = hashlib.sha256(dir_bytes).hexdigest()
+
+            rank_staging_dir = self.extents_dir / f".staging_{self._gen_id}"
+            self._rank_staging_dir = rank_staging_dir
+            rank_staging_dir.mkdir(parents=True, exist_ok=True)
+            _write_bytes_atomic(rank_staging_dir / "directory.bin", dir_bytes)
+
+            scales_layers = (
+                self._scales_to_save
+                if len(self._scales_to_save) == L
+                else self._cached_scales_cpu
+            )
+            if scales_layers is not None and len(scales_layers) == L:
+                scales_sha = _save_torch_atomic(
+                    rank_staging_dir / "layer_scales.pt",
+                    {
+                        "version": SCALES_CACHE_VERSION,
+                        "generation": self._gen_id,
+                        "checkpoint_key": self.config.checkpoint_key,
+                        "a4_prefill_scales": layout.template_a4_prefill_scales,
+                        "num_experts": self.config.num_experts,
+                        "layers": scales_layers,
+                    },
+                )
+
+        # 3. Promote staged generation directories to immutable paths, then atomically swap manifests.
+        old_dirs_to_cleanup: list[tuple[Path, Path]] = []
+        for c, staged_dir, pub_dir_name, pub_dir in pending_atom_pubs:
+            staged_dir.replace(pub_dir)
+            self._atom_writers[c].staging_dir = None
+            self._atom_seg_dirs[c] = pub_dir
+            self._atom_generations[c] = self._gen_id
+            self._atom_seg_sha256[c] = list(self._atom_writers[c].segment_digests)
+            _write_json_atomic(
+                self._canonical_atom_manifest_path(c),
+                {
+                    "format": CANONICAL_ATOM_FORMAT,
+                    "generation": self._gen_id,
+                    "segments_dir": pub_dir_name,
+                    "model_tag": self.config.model_tag,
+                    "checkpoint_key": self.config.checkpoint_key,
+                    "atom_index": c,
+                    "lcm_shards": layout.lcm_shards,
+                    "num_layers": L,
+                    "num_experts": E,
+                    "hidden_size": self.config.hidden_size,
+                    "i_atom": layout.i_atom,
+                    "atom_bytes": layout.atom_bytes,
+                    "records_per_segment": self._atom_recs_per_seg,
+                    "segments": [f"atom_{c:02d}_seg_{k:03d}.bin" for k in range(num_atom_segs)],
+                    "segment_sha256": self._atom_seg_sha256[c],
+                    "layer_sha256": self._atom_layer_sha256[c],
+                },
+            )
+            old_dir = self._atom_old_seg_dirs.get(c)
+            if old_dir is not None:
+                old_dirs_to_cleanup.append((old_dir, pub_dir))
+
+        if pending_sfb_pub is not None:
+            staged_sfb_dir, pub_sfb_name, pub_sfb_dir = pending_sfb_pub
+            staged_sfb_dir.replace(pub_sfb_dir)
+            self._sfb_writer.staging_dir = None
+            self._sfb_seg_dir = pub_sfb_dir
+            self._sfb_generation = self._gen_id
+            self._sfb_seg_sha256 = list(self._sfb_writer.segment_digests)
+            _write_json_atomic(
+                self._sfb_manifest_path(),
+                {
+                    "format": CANONICAL_SFB_FORMAT,
+                    "generation": self._gen_id,
+                    "segments_dir": pub_sfb_name,
+                    "model_tag": self.config.model_tag,
+                    "checkpoint_key": self.config.checkpoint_key,
+                    "world_size": self.config.world_size,
+                    "rank": self.config.rank,
+                    "lcm_shards": layout.lcm_shards,
+                    "num_layers": L,
+                    "num_experts": E,
+                    "hidden_size": self.config.hidden_size,
+                    "intermediate_size": self.config.intermediate_size,
+                    "b_w1s": layout.b_w1s,
+                    "b_w2s": layout.b_w2s,
+                    "sfb_aligned_bytes": layout.sfb_aligned_bytes,
+                    "n64_repack": layout.n64_repack,
+                    "records_per_segment": self._sfb_recs_per_seg,
+                    "segments": [f"sfb_seg_{k:03d}.bin" for k in range(num_sfb_segs)],
+                    "segment_sha256": self._sfb_seg_sha256,
+                    "layer_sha256": self._sfb_layer_sha256,
+                },
+            )
+            if self._sfb_old_seg_dir is not None:
+                old_dirs_to_cleanup.append((self._sfb_old_seg_dir, pub_sfb_dir))
+
+        seg_paths: list[Path] = []
+        seg_names: list[str] = []
+        for c in my_atoms:
+            for k in range(num_atom_segs):
+                seg_paths.append(self._canonical_atom_seg_path(c, k))
+                seg_names.append(f"shard-{c:02d}/extents-experts-seg-{k:03d}")
+        for k in range(num_sfb_segs):
+            seg_paths.append(self._sfb_seg_path(k))
+            seg_names.append(
+                f"tp{self.config.world_size}/rank-{self.config.rank}/extents-experts-sfb-{k:03d}"
+            )
+        self._seg_paths = seg_paths
+        self._seg_names = seg_names
+
+        if need_rank_publish:
+            assert rank_staging_dir is not None and dir_sha is not None
+            pub_rank_dir = self.extents_dir / self._gen_id
+            rank_staging_dir.replace(pub_rank_dir)
+            self._rank_staging_dir = None
+            self._dir_path = pub_rank_dir / "directory.bin"
             _write_json_atomic(
                 self._manifest_path,
                 {
-                    "format": "canonical_mxfp4_v1",
+                    "format": CANONICAL_DIR_FORMAT,
+                    "generation": self._gen_id,
+                    "generation_dir": self._gen_id,
+                    "checkpoint_key": self.config.checkpoint_key,
                     "num_layers": L,
                     "num_experts": E,
                     "intermediate_size": self.config.intermediate_size,
@@ -2027,27 +2374,32 @@ class TieredExpertExtentPacker:
                     "world_size": self.config.world_size,
                     "lcm_shards": layout.lcm_shards,
                     "atoms_per_expert": C,
-                    "atom_bytes": atom_bytes,
-                    "sfb_aligned_bytes": sfb_bytes,
+                    "atom_bytes": layout.atom_bytes,
+                    "sfb_aligned_bytes": layout.sfb_aligned_bytes,
                     "slab_bytes": layout.slab_bytes,
                     "b_w1": layout.b_w1,
                     "b_w2": layout.b_w2,
                     "b_w1s": layout.b_w1s,
                     "b_w2s": layout.b_w2s,
+                    "scales_version": SCALES_CACHE_VERSION,
+                    "a4_prefill_scales": layout.template_a4_prefill_scales,
+                    "dir_sha256": dir_sha,
+                    "scales_sha256": scales_sha,
+                    "atom_generations": {str(c): self._atom_generations[c] for c in my_atoms},
+                    "atom_segment_sha256": {str(c): self._atom_seg_sha256[c] for c in my_atoms},
+                    "sfb_generation": self._sfb_generation,
+                    "sfb_segment_sha256": self._sfb_seg_sha256,
                     "segment_names": seg_names,
                 },
             )
+            if self._rank_old_gen_dir is not None:
+                old_dirs_to_cleanup.append((self._rank_old_gen_dir, pub_rank_dir))
 
-        if len(self._scales_to_save) == L and not self._scales_path.exists():
-            torch.save(
-                {
-                    "version": SCALES_CACHE_VERSION,
-                    "a4_prefill_scales": layout.template_a4_prefill_scales,
-                    "num_experts": self.config.num_experts,
-                    "layers": self._scales_to_save,
-                },
-                self._scales_path,
-            )
+        # 4. Retire superseded generation directories only after every manifest points to the new generation.
+        for old_dir, pub_dir in old_dirs_to_cleanup:
+            if old_dir != pub_dir and old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), layout
 
@@ -2101,12 +2453,15 @@ class TieredExpertExtentPacker:
         return self._dir_path, tuple(self._seg_paths), self.layout
 
     def close(self) -> None:
-        """Close any open segment files left open on early preparation failure."""
+        """Close any open segment files and discard unpublished staging directories on early failure."""
         if self._cur_seg_file is not None:
             try:
                 self._cur_seg_file.close()
             finally:
                 self._cur_seg_file = None
         for writer in self._atom_writers.values():
-            writer.close()
-        self._sfb_writer.close()
+            writer.cleanup()
+        self._sfb_writer.cleanup()
+        if self._rank_staging_dir is not None and self._rank_staging_dir.exists():
+            shutil.rmtree(self._rank_staging_dir, ignore_errors=True)
+            self._rank_staging_dir = None

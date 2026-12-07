@@ -758,17 +758,33 @@ again.
 ## DeepSeek V4.1 Flash
 
 The `deepseek-v4.1-flash` alias selects `deepseek-ai/DeepSeek-V4.1-Flash-1017`
-and supports TP3 and TP4 text generation, reasoning, DSML tool calls, and images
-when the checkpoint contains its vision encoder.
+and supports text generation, reasoning, DSML tool calls, and images when the
+checkpoint contains its vision encoder. Resident SM120/SM121 preparation admits
+TP3, TP4, and TP6 (explicit SM103 preparation admits TP1). Tiered MoE offload
+(`--enable-offload`, SM120/SM121 only) additionally admits TP1 and TP2; it
+cannot accompany `--row-shard-prefill` or `--mixed-prefill`, and omits the full
+Engram projection so offload ranks always run the sharded projection path.
+When omitted on offload deployments, `--max-concurrency` defaults to 4,
+`--mtp-draft-tokens` defaults to 5, and `--speculative-token-capacity` defaults
+to 8. On single-host multi-GPU offload exports, preparation omits the separate
+peer-DMA prefill all-reduce runtime (Helios rejects combining peer DMA copy
+nodes with AsyncTransfer channels) and sizes the single PCIe all-reduce runtime
+to `max(pcie_all_reduce_tokens, prefill_chunk_size)`.
 TP3 partitions the 2304-wide routed and shared experts into 768-wide shards
 without padding. Attention partitions whole output groups: padding eight groups
 to nine gives each rank three groups and 24 heads. The last rank's extra group
 has zero query and output weights; all checkpoint weights and scales remain
 unchanged. Vocabulary shards contain 43136 rows each; the 128 extra gathered
-logits are excluded before sampling. Engram's projection input columns divide its 24 heads evenly across three
-ranks. Every host stores full Engram tables in checkpoint row order; local ranks
-share table reads and bounded host caching. Graphs request canonical table rows,
-and each rank selects its head columns for the partial projection before reduction.
+logits are excluded before sampling. Engram divides its 24 hash heads across
+canonical buckets whose count `lcm_shards` must divide 24 and be divisible by
+the deployment's TP width (for single deployments, `lcm_shards` defaults to the
+TP width; unified multi-deployment exports choose the LCM of the requested TP
+widths). Each bucket spans a fixed contiguous range of table rows, and each rank
+owns `lcm_shards / TP` consecutive buckets so TP1, TP2, TP3, TP4, and TP6
+deployments share identical Engram table segments inside a unified core. Every
+host stores full Engram tables in checkpoint row order; local ranks share table
+reads and bounded host caching. Graphs request canonical table rows, and each
+rank selects its head columns for the partial projection before reduction.
 Exports use the native DeepSeek V4.1 prompt encoder and include only the tokenizer
 asset. Vision exports bind the atomic `<｜deepseek_image｜>` token as ID 129264,
 which must agree with checkpoint `image_token_id`. Cores without explicit
@@ -901,7 +917,12 @@ DeepSeek V4.1's logical cache pages cover 128 tokens across compressed latent an
 index regions with different byte sizes. Continuation rows retain sliding
 windows, pending compression state, partial pages, DSpark context windows, and the
 last hidden state. Both use runtime-sized virtual ranges; exported cores
-contain their layouts and capacity bounds without cache payloads.
+contain their layouts and capacity bounds without cache payloads. The
+continuation pool bounds its virtual address reservation to
+`min(total_memory, 64 GiB)` while taking
+`max(state_rows + 1, max_row_bytes // row_bytes)`, so the explicit minimum row
+count (snapshots plus execution rows) takes precedence whenever it exceeds the
+64 GiB virtual bound.
 Engram indexing runs in the graph over committed history and candidate tokens.
 The three preceding tokens live in continuation state, including reused prefixes.
 DSpark proposals, target verification, and accepted-state commit use the shared

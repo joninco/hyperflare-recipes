@@ -21,7 +21,10 @@ class EmbeddingHeadPartition:
         if type(lcm_shards) is not int or lcm_shards < 1:
             raise ValueError("embedding lcm_shards must be a positive integer")
         if lcm_shards % world != 0 or head_count % lcm_shards != 0:
-            return world
+            raise ValueError(
+                f"embedding lcm_shards ({lcm_shards}) must be divisible by world ({world}) "
+                f"and divide head_count ({head_count})"
+            )
         return lcm_shards
 
     @classmethod

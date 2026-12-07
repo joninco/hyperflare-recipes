@@ -126,9 +126,36 @@ def test_preparation_config_tp1_offload_and_lcm_shards_validation():
     with pytest.raises(ValueError, match="distinct GPUs"):
         PreparationConfig(parameters=DeepSeek41Parameters(), devices=(0,))
 
-    for bad in (0, -4, True, "4"):
+    for bad in (0, -4, True, "4", 16, 5):
         with pytest.raises(ValueError, match="lcm_shards"):
             PreparationConfig(parameters=offload, devices=(0,), lcm_shards=bad)
+    for bad in (3, 16, 10):
+        with pytest.raises(ValueError, match="lcm_shards"):
+            PreparationConfig(parameters=offload, devices=(0, 1), lcm_shards=bad)
+
+
+def test_prepare_rank_rejects_incompatible_export_lcm_shards_before_opening_extents(monkeypatch, tmp_path):
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import prepare_rank
+
+    offload = DeepSeek41Parameters(
+        tiered_moe_offload=TieredMoeOffloadParameters(
+            enabled=True, predictor_mode="none", extents_dir=str(tmp_path / "ext"),
+        ),
+    )
+    cfg = PreparationConfig(parameters=offload, devices=(0,), lcm_shards=None)
+
+    def _forbid_configure(*args, **kwargs):
+        raise AssertionError("TieredMoeAttachment.configure must not run with invalid lcm_shards")
+
+    monkeypatch.setattr(TieredMoeAttachment, "configure", classmethod(_forbid_configure))
+    monkeypatch.setattr(
+        "hyperflare_recipes.recipes.deepseek41.bootstrap.inspect_indexed_checkpoint",
+        lambda _snap: SimpleNamespace(shards=(), metadata_path=tmp_path),
+    )
+    with core_snapshot.export_options(tmp_path / "cache", lcm_shards=16):
+        with pytest.raises(ValueError, match="lcm_shards"):
+            prepare_rank(tmp_path, cfg, rank=0, group=None, core_storage=SimpleNamespace())
 
 
 def test_recipe_prepare_forwards_lcm_shards_and_dispatches_tp1(monkeypatch, tmp_path):
@@ -770,6 +797,13 @@ def test_capture_w4a8_resident_repack_matches_b12x_reference(
     layer = SimpleNamespace(experts=SimpleNamespace(experts=prepared))
     stream = torch.cuda.Stream(device=device)
     pool = torch.cuda.graph_pool_handle()
+
+    # Queue delayed producer work on the caller's default stream right before capture on the
+    # separate stream, without synchronizing first: _capture_w4a8_resident_repack must order its
+    # warm-up and flag initialization after the caller's stream.
+    torch.cuda._sleep(15_000_000)
+    impl.w1_fp4.copy_(ref_w1)
+    impl.w2_fp4.copy_(ref_w2)
     tuning_graphs, tuned_bindings, buffers, scratch = _capture_w4a8_resident_repack(
         (layer,),
         hidden_size=hidden,

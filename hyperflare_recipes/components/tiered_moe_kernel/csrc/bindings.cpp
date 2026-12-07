@@ -31,7 +31,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("stg_w2") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
         py::arg("b_w1") = int64_t{0}, py::arg("b_w2") = int64_t{0},
-        py::arg("hidden_size") = 0, py::arg("i_atom") = 0, py::arg("n64_repack") = 0);
+        py::arg("hidden_size") = 0, py::arg("i_atom") = 0, py::arg("n64_repack") = 0,
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_demand_and_remap", &tiered_moe::tiered_moe_demand_and_remap,
@@ -58,7 +59,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("wait_n_cmds") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_demand_and_wait", &tiered_moe::tiered_moe_demand_and_wait,
@@ -85,7 +87,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("wait_n_cmds") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_direct_prefetch", &tiered_moe::tiered_moe_direct_prefetch,
@@ -109,7 +112,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_inflight_n_cmds") = c10::nullopt,
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_predict_shadow_recur_and_issue", &tiered_moe::tiered_moe_predict_shadow_recur_and_issue,
@@ -148,7 +152,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_inflight_n_cmds") = c10::nullopt,
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_embed_prefetch", &tiered_moe::tiered_moe_embed_prefetch,
@@ -176,7 +181,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_inflight_n_cmds") = c10::nullopt,
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_wait_and_gather", &tiered_moe::tiered_moe_wait_and_gather,
@@ -242,7 +248,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("wave_n_cmds") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_prefill_wave_prepare", &tiered_moe::tiered_moe_prefill_wave_prepare,
@@ -262,7 +269,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("wave_n_cmds") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_prefill_prefetch_tile", &tiered_moe::tiered_moe_prefill_prefetch_tile,
@@ -283,7 +291,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("ram_inflight_n_cmds") = c10::nullopt,
         py::arg("ram_slot_format") = c10::nullopt,
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0});
+        py::arg("atoms_per_expert") = 0, py::arg("atom_bytes") = int64_t{0}, py::arg("sfb_bytes") = int64_t{0},
+        py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
         "tiered_moe_unpack_w4a8_from_atoms", &tiered_moe::tiered_moe_unpack_w4a8_from_atoms,

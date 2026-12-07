@@ -7,6 +7,46 @@
 
 namespace tiered_moe {
 
+// Invalidate directory and staging handoff state for an expert whose transfer wait failed
+// (e.g., host worker stopped mid-group) so partial bytes are never gathered, written back,
+// promoted to resident slots, or cleared of `vram_slot_needs_unpack`.
+__device__ __forceinline__ void invalidate_failed_transfer(
+    int32_t* vram_slot,
+    int32_t* ram_slot,
+    int32_t* inflight_slot,
+    int32_t* inflight_is_bypass,
+    int32_t* ram_inflight_slot,
+    int32_t* ram_inflight_comp,
+    int32_t* vram_owner,
+    int32_t* ram_owner,
+    uint8_t* inflight_n_cmds,
+    uint8_t* ram_inflight_n_cmds,
+    int32_t* gather_src_slots,
+    int u,
+    int e,
+    int idx,
+    int32_t cs
+) {
+    if (gather_src_slots != nullptr) {
+        gather_src_slots[u] = -1;
+    }
+    int32_t s = inflight_slot[idx];
+    if (s >= 0) {
+        if (vram_slot[idx] == s) vram_slot[idx] = -1;
+        if (vram_owner[s] == e || vram_owner[s] == idx) vram_owner[s] = -1;
+        inflight_slot[idx] = -1;
+        inflight_is_bypass[idx] = 0;
+        if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = 0;
+    }
+    int32_t rs = ram_inflight_slot[idx];
+    if (rs >= 0 && ram_inflight_comp[idx] == cs) {
+        if (ram_slot[idx] == rs) ram_slot[idx] = -1;
+        if (ram_owner[rs] == e) ram_owner[rs] = -1;
+        ram_inflight_slot[idx] = -1;
+        if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = 0;
+    }
+}
+
 // ==================== Kernel 2: Parallel 256-Thread Demand Miss Resolution, Remap & Active List ====================
 // Runs immediately after router top-k so Layer l demand misses begin DMA/NVMe transfer
 // in a single batched ring doorbell before any concurrent lookahead predictor runs.
@@ -41,6 +81,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     uint8_t* ram_inflight_n_cmds,
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
     const int32_t* route_ids,
     const float* route_weights,
     const int32_t* num_valid_tokens_ptr,
@@ -405,10 +446,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     __shared__ uint64_t s_cached_head;
     __shared__ uint64_t s_start_tail;
     __shared__ int32_t s_need_ram;
+    __shared__ uint32_t s_demand_slots_used;
+    __shared__ int32_t s_demand_drain_start;
     if (tid == 0) {
         s_start_tail = hdr->cmd_tail;
         s_tail = s_start_tail;
         s_cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+        s_demand_slots_used = 0;
+        s_demand_drain_start = 0;
     }
     __syncthreads();
 
@@ -526,7 +571,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                 // Pass C: rare fallback if every unpinned bypass slot is simultaneously in-flight.
                 if (dst_vram < 0) {
                     if (s_tail > s_start_tail) {
-                        commit_ring_tail(hdr, s_tail);
+                        commit_ring_tail(hdr, ring_cap, s_tail);
                         s_start_tail = s_tail;
                     }
                     for (int64_t try_i = 0; try_i < bypass_cap; ++try_i) {
@@ -576,10 +621,47 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             int32_t rslot = rslot_cur;
             int32_t new_rslot = -1;
             bool submitted = false;
+            if (dst_vram >= 0 && comp_slot_expected == nullptr) {
+                const uint32_t half_comp = comp_slots >> 1;
+                const uint32_t need_comp = (rslot >= 0)
+                    ? 1u
+                    : static_cast<uint32_t>(canonical_disk_cmds(atom_cfg));
+                if (s_demand_slots_used + need_comp > half_comp) {
+                    if (s_tail > s_start_tail) {
+                        commit_ring_tail(hdr, ring_cap, s_tail);
+                        s_start_tail = s_tail;
+                    }
+                    bool drain_ok = true;
+                    for (int dm = s_demand_drain_start; dm < m; ++dm) {
+                        int du = s_miss_u[dm];
+                        int32_t dcs = wait_comp_slots[du];
+                        if (dcs < 0) continue;
+                        if (!wait_cookie_group(
+                                hdr, comp, comp_slots, static_cast<uint32_t>(dcs),
+                                read_n_cmds(wait_n_cmds, du), wait_cookies[du], is_dev)) {
+                            int de = s_active_e[du];
+                            invalidate_failed_transfer(
+                                vram_slot, ram_slot, inflight_slot, inflight_is_bypass,
+                                ram_inflight_slot, ram_inflight_comp,
+                                vram_owner, ram_owner, inflight_n_cmds, ram_inflight_n_cmds,
+                                gather_src_slots, du, de, layer * E + de, dcs);
+                            drain_ok = false;
+                            break;
+                        }
+                    }
+                    if (!drain_ok) {
+                        dst_vram = -1;
+                    } else {
+                        s_demand_slots_used = 0;
+                        s_demand_drain_start = m;
+                    }
+                }
+            }
             if (dst_vram >= 0) {
                 if (rslot >= 0) {
                     submitted = submit_expert_host_to_dev(
-                        hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
                         idx, rslot, dst_vram, slab_bytes, PRIO_DEMAND, epoch, true,
                         ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
                 } else {
@@ -587,18 +669,20 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         new_rslot = static_cast<int32_t>(rbase + best_ri);
                     }
                     submitted = submit_expert_disk_to_dev(
-                        hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
                         idx, dst_vram, new_rslot, slab_bytes, PRIO_DEMAND, epoch, true,
                         vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
                 }
             }
 
             if (!submitted) {
-                gather_src_slots[u] = (dst_vram >= 0) ? dst_vram : 0;
+                gather_src_slots[u] = -1;
                 wait_comp_slots[u] = -1;
                 wait_cookies[u] = 0;
                 if (wait_n_cmds != nullptr) wait_n_cmds[u] = 0;
             } else {
+                s_demand_slots_used += static_cast<uint32_t>(n_cmds);
                 if (!is_bypass) {
                     if (dst_vi >= 0) s_vscore[dst_vi] = UINT64_MAX;
                     if (do_excl_d2h_demote) {
@@ -699,7 +783,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                         uint64_t d2h_cookie = 0;
                         uint8_t d2h_ncmds = 1;
                         if (submit_expert_dev_to_host(
-                                hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                                hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                                s_tail, s_cached_head, dir_meta, atom_cfg,
                                 old_idx, vic_vram, dst_ram, slab_bytes, PRIO_WARM, epoch, true,
                                 vram_slot_needs_unpack, ram_slot_format, d2h_cslot, d2h_cookie, d2h_ncmds)) {
                             s_vscore[vic_vi] = UINT64_MAX;
@@ -756,6 +841,12 @@ __global__ void tiered_moe_demand_and_remap_kernel(
             if (!wait_cookie_group(
                     hdr, comp, comp_slots, static_cast<uint32_t>(cs),
                     read_n_cmds(wait_n_cmds, u), wait_cookies[u], is_dev)) {
+                int e = s_active_e[u];
+                invalidate_failed_transfer(
+                    vram_slot, ram_slot, inflight_slot, inflight_is_bypass,
+                    ram_inflight_slot, ram_inflight_comp,
+                    vram_owner, ram_owner, inflight_n_cmds, ram_inflight_n_cmds,
+                    gather_src_slots, u, e, layer * E + e, cs);
                 continue;
             }
             int e = s_active_e[u];
@@ -815,6 +906,7 @@ __global__ void tiered_moe_wait_kernel(
     uint8_t* ram_inflight_n_cmds,
     const int32_t* active_count_ptr,
     const int32_t* active_expert_ids,
+    int32_t* gather_src_slots,
     const int32_t* wait_comp_slots,
     const uint64_t* wait_cookies,
     const uint8_t* wait_n_cmds,
@@ -834,13 +926,18 @@ __global__ void tiered_moe_wait_kernel(
     for (int u = tid; u < U; u += blockDim.x) {
         int32_t cs = wait_comp_slots[u];
         if (cs < 0) continue;
+        int e = active_expert_ids[u];
+        int idx = layer * E + e;
         if (!wait_cookie_group(
                 hdr, comp, comp_slots, static_cast<uint32_t>(cs),
                 read_n_cmds(wait_n_cmds, u), wait_cookies[u], is_dev)) {
+            invalidate_failed_transfer(
+                vram_slot, ram_slot, inflight_slot, inflight_is_bypass,
+                ram_inflight_slot, ram_inflight_comp,
+                vram_owner, ram_owner, inflight_n_cmds, ram_inflight_n_cmds,
+                gather_src_slots, u, e, idx, cs);
             continue;
         }
-        int e = active_expert_ids[u];
-        int idx = layer * E + e;
         int32_t s = inflight_slot[idx];
         if (s >= 0) {
             if (inflight_is_bypass[idx] == 0) {
@@ -898,14 +995,22 @@ __global__ void tiered_moe_gather_kernel(
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
-    // Copy per-expert FP32 scales on block 0
-    if (blockIdx.x == 0 && threadIdx.x < U) {
-        int u = threadIdx.x;
-        int e = active_expert_ids[u];
-        stg_a1g[u] = layer_a1g[e];
-        stg_w1a[u] = layer_w1a[e];
-        stg_a2g[u] = layer_a2g[e];
-        stg_w2a[u] = layer_w2a[e];
+    // Copy per-expert FP32 scales on block 0; zero failed entries (`gather_src_slots[u] < 0`).
+    if (blockIdx.x == 0) {
+        for (int u = threadIdx.x; u < U; u += blockDim.x) {
+            if (gather_src_slots[u] < 0) {
+                stg_a1g[u] = 0.0f;
+                stg_w1a[u] = 0.0f;
+                stg_a2g[u] = 0.0f;
+                stg_w2a[u] = 0.0f;
+            } else {
+                int e = active_expert_ids[u];
+                stg_a1g[u] = layer_a1g[e];
+                stg_w1a[u] = layer_w1a[e];
+                stg_a2g[u] = layer_a2g[e];
+                stg_w2a[u] = layer_w2a[e];
+            }
+        }
     }
 
     const int64_t v_w1 = b_w1 >> 4;
@@ -930,6 +1035,18 @@ __global__ void tiered_moe_gather_kernel(
         const int sub = tile_id - u * tiles_per_exp;
         const int64_t start = static_cast<int64_t>(sub) * blockDim.x + threadIdx.x;
         const int32_t src_slot = gather_src_slots[u];
+        if (src_slot < 0) {
+            const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+            uint4* d1 = dst_w1 + static_cast<int64_t>(u) * v_w1;
+            for (int64_t i = start; i < v_w1; i += stride) d1[i] = zero4;
+            uint4* d2 = dst_w2 + static_cast<int64_t>(u) * v_w2;
+            for (int64_t i = start; i < v_w2; i += stride) d2[i] = zero4;
+            uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
+            for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = zero4;
+            uint4* d2s = dst_w2s + static_cast<int64_t>(u) * v_w2s;
+            for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = zero4;
+            continue;
+        }
         const uint4* src = reinterpret_cast<const uint4*>(
             device_pool + static_cast<int64_t>(src_slot) * slab_bytes);
 
@@ -982,13 +1099,21 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
-    if (blockIdx.x == 0 && threadIdx.x < U) {
-        int u = threadIdx.x;
-        int e = active_expert_ids[u];
-        stg_a1g[u] = layer_a1g[e];
-        stg_w1a[u] = layer_w1a[e];
-        stg_a2g[u] = layer_a2g[e];
-        stg_w2a[u] = layer_w2a[e];
+    if (blockIdx.x == 0) {
+        for (int u = threadIdx.x; u < U; u += blockDim.x) {
+            if (gather_src_slots[u] < 0) {
+                stg_a1g[u] = 0.0f;
+                stg_w1a[u] = 0.0f;
+                stg_a2g[u] = 0.0f;
+                stg_w2a[u] = 0.0f;
+            } else {
+                int e = active_expert_ids[u];
+                stg_a1g[u] = layer_a1g[e];
+                stg_w1a[u] = layer_w1a[e];
+                stg_a2g[u] = layer_a2g[e];
+                stg_w2a[u] = layer_w2a[e];
+            }
+        }
     }
 
     const bool full_res = (dir_meta[12] != 0);
@@ -1016,6 +1141,18 @@ __global__ void tiered_moe_gather_or_unpack_w4a8_kernel(
         const int sub = tile_id - u * tiles_per_exp;
         const int64_t start = static_cast<int64_t>(sub) * blockDim.x + threadIdx.x;
         const int32_t src_slot = gather_src_slots[u];
+        if (src_slot < 0) {
+            const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+            uint4* d1 = dst_w1 + static_cast<int64_t>(u) * v_w1;
+            for (int64_t i = start; i < v_w1; i += stride) d1[i] = zero4;
+            uint4* d2 = dst_w2 + static_cast<int64_t>(u) * v_w2;
+            for (int64_t i = start; i < v_w2; i += stride) d2[i] = zero4;
+            uint4* d1s = dst_w1s + static_cast<int64_t>(u) * v_w1s;
+            for (int64_t i = start; i < v_w1s; i += stride) d1s[i] = zero4;
+            uint4* d2s = dst_w2s + static_cast<int64_t>(u) * v_w2s;
+            for (int64_t i = start; i < v_w2s; i += stride) d2s[i] = zero4;
+            continue;
+        }
         const uint8_t* slot_ptr = device_pool + static_cast<int64_t>(src_slot) * slab_bytes;
         const uint4* src = reinterpret_cast<const uint4*>(slot_ptr);
         const bool needs_unpack = (!full_res) && (vram_slot_needs_unpack[src_slot] != 0);
@@ -1085,7 +1222,7 @@ __global__ void tiered_moe_writeback_unpacked_kernel(
     for (int tile_id = blockIdx.x; tile_id < total_tiles; tile_id += gridDim.x) {
         const int u = tile_id / tiles_per_exp;
         const int32_t src_slot = gather_src_slots[u];
-        if (vram_slot_needs_unpack[src_slot] == 0) continue;
+        if (src_slot < 0 || vram_slot_needs_unpack[src_slot] == 0) continue;
 
         const int sub = tile_id - u * tiles_per_exp;
         const int64_t start = static_cast<int64_t>(sub) * blockDim.x + threadIdx.x;
@@ -1111,7 +1248,7 @@ __global__ void tiered_moe_clear_unpacked_flags_kernel(
     const int U = *active_count_ptr;
     for (int u = threadIdx.x; u < U; u += blockDim.x) {
         const int32_t s = gather_src_slots[u];
-        if (vram_slot_needs_unpack[s] != 0) {
+        if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
             vram_slot_needs_unpack[s] = 0;
         }
     }
@@ -1141,13 +1278,13 @@ static void launch_demand_and_remap_impl(
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wait_n_cmds,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_demand_and_remap");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_demand_and_remap");
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
@@ -1173,6 +1310,7 @@ static void launch_demand_and_remap_impl(
         ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr,
         vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr,
+        comp_expected_ptr,
         route_ids.data_ptr<int32_t>(), route_weights.data_ptr<float>(), nv_ptr,
         out_local_ids.data_ptr<int32_t>(), out_weights.data_ptr<float>(),
         active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
@@ -1206,7 +1344,8 @@ void tiered_moe_demand_and_remap(
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wait_n_cmds,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
     launch_demand_and_remap_impl(
         control, dev_comp, dir_meta,
@@ -1222,7 +1361,7 @@ void tiered_moe_demand_and_remap(
         layer, E, S_active, tile_start, tile_end, 0,
         vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_inflight_n_cmds,
         ram_slot_format, vram_slot_needs_unpack, wait_n_cmds,
-        atoms_per_expert, atom_bytes, sfb_bytes);
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_slot_expected);
 }
 
 void tiered_moe_demand_and_wait(
@@ -1249,7 +1388,8 @@ void tiered_moe_demand_and_wait(
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wait_n_cmds,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
     launch_demand_and_remap_impl(
         control, dev_comp, dir_meta,
@@ -1265,7 +1405,7 @@ void tiered_moe_demand_and_wait(
         layer, E, S_active, tile_start, tile_end, 1,
         vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_inflight_n_cmds,
         ram_slot_format, vram_slot_needs_unpack, wait_n_cmds,
-        atoms_per_expert, atom_bytes, sfb_bytes);
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_slot_expected);
 }
 
 void tiered_moe_wait_and_gather(
@@ -1308,6 +1448,16 @@ void tiered_moe_wait_and_gather(
         }
     }
     auto stream = c10::cuda::getCurrentCUDAStream();
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_wait_and_gather");
+    if (atoms_per_expert > 0) {
+        TORCH_CHECK(
+            vram_slot_needs_unpack.has_value(),
+            "canonical multi-extent wait_and_gather requires vram_slot_needs_unpack");
+        validate_canonical_unpack_geometry(
+            atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, b_w1, b_w2,
+            "tiered_moe_wait_and_gather");
+    }
     tiered_moe_wait_kernel<<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
@@ -1322,6 +1472,7 @@ void tiered_moe_wait_and_gather(
         inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(),
         wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
         wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr,
         layer, E);
@@ -1339,14 +1490,6 @@ void tiered_moe_wait_and_gather(
             layer_a2g.data_ptr<float>(), layer_w2a.data_ptr<float>(),
             slab_bytes, b_w1, b_w2, b_w1s, b_w2s);
     } else {
-        TORCH_CHECK(
-            vram_slot_needs_unpack.has_value(),
-            "canonical multi-extent wait_and_gather requires vram_slot_needs_unpack");
-        CanonicalAtomConfig atom_cfg{
-            atoms_per_expert,
-            static_cast<uint32_t>(atom_bytes),
-            static_cast<uint32_t>(sfb_bytes),
-        };
         uint8_t* v_unpk_ptr = vram_slot_needs_unpack->data_ptr<uint8_t>();
         tiered_moe_gather_or_unpack_w4a8_kernel<<<752, 256, 0, stream>>>(
             dir_meta.data_ptr<int64_t>(),
@@ -1412,6 +1555,7 @@ void tiered_moe_wait_only(
         inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
+        nullptr,
         wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
         wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr,
         layer, E);

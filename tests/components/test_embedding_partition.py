@@ -80,8 +80,7 @@ def test_lcm_bucket_partitions_are_exact_concatenations_across_tp_worlds(lcm_sha
             assert cursor == part.rows
         assert sorted(seen_rows) == list(range(total))
 
-    # Non-dividing lcm_shards falls back cleanly to standard world interleaving; non-positive fails.
-    fallback = EmbeddingHeadPartition.for_rank(offsets, total, 1, 2, lcm_shards=16)
-    assert fallback == EmbeddingHeadPartition.for_rank(offsets, total, 1, 2)
-    with pytest.raises(ValueError, match="lcm_shards"):
-        EmbeddingHeadPartition.for_rank(offsets, total, 0, 1, lcm_shards=0)
+    # Incompatible or non-positive lcm_shards must be rejected instead of falling back silently.
+    for bad_world, bad_lcm in ((1, 16), (2, 16), (2, 3), (4, 6), (1, 0), (1, -4)):
+        with pytest.raises(ValueError, match="lcm_shards"):
+            EmbeddingHeadPartition.for_rank(offsets, total, 0, bad_world, lcm_shards=bad_lcm)

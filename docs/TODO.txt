@@ -442,3 +442,11 @@
     SM121 eligibility is currently restricted to `rank == 256`. Close when SM121
     launch tuning, numerical parity, and `tests/recipes/test_qwen38_hyperconnection_gate_cuda.py`
     pass for those ranks.
+
+[ ] Measure native serving throughput and speculative acceptance for tiered MoE
+    offload with default speculative draft depth 5 versus depth 3
+    (`TieredMoeOffloadParameters.default_draft_tokens`). Existing DeepSeek V4.1
+    offload serving measurements ran on a core exported at draft depth 3; depth 5
+    is covered only by parameter-resolution tests. Close when a regenerated
+    offload core at draft depth 5 is compared against depth 3 under matched
+    prompts and cache budgets.

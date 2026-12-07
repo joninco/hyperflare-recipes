@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 import struct
@@ -16,6 +17,14 @@ import torch
 
 if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
     pytest.skip("set FLARE_RUN_CUDA_TESTS=1 to run CUDA canonical MXFP4 offload tests", allow_module_level=True)
+
+
+@contextlib.contextmanager
+def _ordered_stream(stream: torch.cuda.Stream):
+    """Order ``stream`` after all prior work queued on the caller's current CUDA stream."""
+    stream.wait_stream(torch.cuda.current_stream(stream.device))
+    with torch.cuda.stream(stream):
+        yield
 
 from b12x.moe import fused_moe as moe
 from b12x.sequence import MappedHostAllocation
@@ -64,6 +73,11 @@ class _CanonicalHostTransferWorker:
         use_device_completions: bool = True,
         reverse_group_order: bool = False,
         delay_last_s: float = 0.0,
+        delay_first_group_s: float = 0.0,
+        reverse_batch_groups: bool = False,
+        stop_after_commands: int | None = None,
+        on_before_stop=None,
+        pause_event: threading.Event | None = None,
         initial_ring_pos: int = 0,
     ) -> None:
         self.control = control
@@ -75,8 +89,17 @@ class _CanonicalHostTransferWorker:
         self.use_device_completions = use_device_completions
         self.reverse_group_order = reverse_group_order
         self.delay_last_s = delay_last_s
+        self.delay_first_group_s = delay_first_group_s
+        self.reverse_batch_groups = reverse_batch_groups
+        self.stop_after_commands = stop_after_commands
+        self.on_before_stop = on_before_stop
+        self.pause_event = pause_event
         self.initial_ring_pos = initial_ring_pos
         self.device = device_pool.device
+        self._first_group_delayed = False
+        self.completed_events: list[tuple[int, int, int]] = []  # (seq, comp_slot, signal_value)
+        self.fetched_events: list[tuple[int, int, int]] = []    # (seq, comp_slot, signal_value)
+        self._event_seq = 0
 
         raw_dir = dir_path.read_bytes()
         self.dir_entries: list[tuple[int, int, int]] = [
@@ -182,6 +205,8 @@ class _CanonicalHostTransferWorker:
             copy_stream.synchronize()
         else:
             struct.pack_into("<Q", self.host_buf, comp_offset + comp_slot * 8, signal_value)
+        self._event_seq += 1
+        self.completed_events.append((self._event_seq, comp_slot, signal_value))
 
     def _run(self) -> None:
         torch.cuda.set_device(self.device)
@@ -190,8 +215,12 @@ class _CanonicalHostTransferWorker:
         mask = self.ring_capacity - 1
         comp_offset = 256 + self.ring_capacity * 64
         flat_dev = self.device_pool.view(-1)
+        executed_count = 0
 
         while not self._stop.is_set():
+            if self.pause_event is not None and self.pause_event.is_set():
+                time.sleep(0.0005)
+                continue
             (tail,) = struct.unpack_from("<Q", self.host_buf, 64)
             if head == tail:
                 time.sleep(0.0001)
@@ -213,26 +242,59 @@ class _CanonicalHostTransferWorker:
                 ) = struct.unpack_from(CMD_FMT, self.host_buf, slot_off)
                 cmd = (opcode, extent_id, comp_slot, host_off, dev_off, nbytes, signal_value)
                 self.commands_seen.append(cmd)
+                self._event_seq += 1
+                self.fetched_events.append((self._event_seq, comp_slot, signal_value))
                 batch.append(cmd)
                 head += 1
 
-            if self.reverse_group_order and len(batch) > 1:
-                # Reorder contiguous commands that share one signal_value (atom C first, atom 0 last).
-                idx = 0
-                while idx < len(batch):
-                    end = idx + 1
-                    while end < len(batch) and batch[end][6] == batch[idx][6]:
-                        end += 1
-                    group = list(reversed(batch[idx:end]))
-                    for pos, cmd in enumerate(group):
-                        if pos == len(group) - 1 and self.delay_last_s > 0.0 and len(group) > 1:
-                            time.sleep(self.delay_last_s)
-                        self._execute_one(copy_stream, flat_dev, comp_offset, cmd)
-                    idx = end
+            # Split contiguous commands sharing one signal_value into groups.
+            groups: list[list[tuple[int, int, int, int, int, int, int]]] = []
+            idx = 0
+            while idx < len(batch):
+                end = idx + 1
+                while end < len(batch) and batch[end][6] == batch[idx][6]:
+                    end += 1
+                grp = batch[idx:end]
+                if self.reverse_group_order and len(grp) > 1:
+                    grp = list(reversed(grp))
+                groups.append(grp)
+                idx = end
+
+            if self.reverse_batch_groups and len(groups) > 1:
+                # Delay the first group's remaining reads while completing later groups first.
+                first_group = groups[0]
+                later_groups = list(reversed(groups[1:]))
+                ordered_groups = later_groups + [first_group]
             else:
-                for cmd in batch:
+                ordered_groups = groups
+
+            stopped_early = False
+            for grp_idx, grp in enumerate(ordered_groups):
+                is_delayed_first = (
+                    self.delay_first_group_s > 0.0
+                    and not self._first_group_delayed
+                    and ((self.reverse_batch_groups and grp_idx == len(ordered_groups) - 1)
+                         or (not self.reverse_batch_groups and grp_idx == 0))
+                )
+                for pos, cmd in enumerate(grp):
+                    if is_delayed_first and pos == 0:
+                        self._first_group_delayed = True
+                        time.sleep(self.delay_first_group_s)
+                    elif pos == len(grp) - 1 and self.delay_last_s > 0.0 and len(grp) > 1:
+                        time.sleep(self.delay_last_s)
                     self._execute_one(copy_stream, flat_dev, comp_offset, cmd)
-            struct.pack_into("<Q", self.host_buf, 128, head)
+                    executed_count += 1
+                    if self.stop_after_commands is not None and executed_count >= self.stop_after_commands:
+                        if self.on_before_stop is not None:
+                            self.on_before_stop()
+                        struct.pack_into("<I", self.host_buf, 136, STATE_STOPPED)
+                        self._stop.set()
+                        stopped_early = True
+                        break
+                if stopped_early:
+                    break
+            if not stopped_early:
+                struct.pack_into("<Q", self.host_buf, 128, head)
 
 
 def _alloc_canonical_harness(
@@ -290,6 +352,7 @@ def _alloc_canonical_harness(
         torch.zeros((total_exp,), dtype=torch.uint8, device=device),           # 25: ram_inflight_n_cmds
         torch.zeros((total_exp,), dtype=torch.uint8, device=device),           # 26: ram_slot_format
         torch.zeros((total_exp,), dtype=torch.uint8, device=device),           # 27: vram_slot_needs_unpack
+        torch.zeros((completion_slots,), dtype=torch.int64, device=device),    # 28: comp_slot_expected
     ]
     active = [
         torch.zeros((1,), dtype=torch.int32, device=device),                   # 0: active_count
@@ -538,7 +601,7 @@ def test_cuda_unpack_w4a8_kernels_bit_exact_vs_b12x(
         worker.start()
         try:
             compute_stream = torch.cuda.Stream(device=device)
-            with torch.cuda.stream(compute_stream):
+            with _ordered_stream(compute_stream):
                 mod.tiered_moe_init(
                     state[0], state[1], state[2], layer_weights, priority_order,
                     *state[3:22], status_out,
@@ -686,7 +749,7 @@ def test_cuda_b12x_w4a8_moe_gemm_numerical_parity_tp4_tp2_tp1(
     worker.start()
     try:
         layout = rt.layout
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             rt.mod.tiered_moe_init(
                 rt.control_tensor, rt.device_completions, rt.dir_meta,
                 rt.layer_weights, rt.priority_order,
@@ -703,6 +766,7 @@ def test_cuda_b12x_w4a8_moe_gemm_numerical_parity_tp4_tp2_tp1(
                 rt.device_pool, rt.stg_w1, rt.stg_w2,
                 layout.atoms_per_expert, layout.atom_bytes, layout.sfb_aligned_bytes,
                 layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                rt.comp_slot_expected,
             )
         compute_stream.synchronize()
         assert int(rt.init_status.item()) == 0
@@ -744,7 +808,7 @@ def test_cuda_b12x_w4a8_moe_gemm_numerical_parity_tp4_tp2_tp1(
                     for k in range(top_k):
                         wts_single = torch.zeros_like(wts)
                         wts_single[:, k] = wts[:, k]
-                        with torch.cuda.stream(compute_stream):
+                        with _ordered_stream(compute_stream):
                             y_ref_1 = ref_ops[l](x, ids, wts_single).clone()
                             y_ref_1_repeat = ref_ops[l](x, ids, wts_single).clone()
                             y_off_1 = off_ops[l](x, ids, wts_single).clone()
@@ -765,7 +829,7 @@ def test_cuda_b12x_w4a8_moe_gemm_numerical_parity_tp4_tp2_tp1(
                                 f"TP{world_size} layer {l} slot {k} off_rel_l2={off_rel_l2:.6e} "
                                 f"exceeds reference repeatability self_rel_l2={self_rel_l2:.6e}"
                             )
-                    with torch.cuda.stream(compute_stream):
+                    with _ordered_stream(compute_stream):
                         y_ref = ref_ops[l](x, ids, wts).clone()
                         y_ref_repeat = ref_ops[l](x, ids, wts).clone()
                         y_off = off_ops[l](x, ids, wts).clone()
@@ -808,7 +872,9 @@ def test_cuda_abi_v1_ring_wrap_and_out_of_order_completions(
     assert layout is not None and layout.atoms_per_expert == 4  # C+1 = 5 commands per expert
     C = layout.atoms_per_expert
     ring_cap = 16
-    comp_slots = 16
+    # Demand partition uses [0, comp_slots // 2); comp_slots=32 gives a 16-slot demand partition.
+    comp_slots = 32
+    demand_half = comp_slots // 2
     s_active = 4
 
     control, device_pool, status_out, layer_weights, priority_order, state, active, staging = _alloc_canonical_harness(
@@ -827,7 +893,7 @@ def test_cuda_abi_v1_ring_wrap_and_out_of_order_completions(
     compute_stream = torch.cuda.Stream(device=device)
     worker.start()
     try:
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_init(
                 state[0], state[1], state[2], layer_weights, priority_order,
                 *state[3:22], status_out,
@@ -836,19 +902,23 @@ def test_cuda_abi_v1_ring_wrap_and_out_of_order_completions(
                 device_pool, staging[0], staging[1],
                 C, layout.atom_bytes, layout.sfb_aligned_bytes,
                 layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                state[28],
             )
         compute_stream.synchronize()
         assert int(status_out.item()) == 0
         worker.wait_idle()
 
-        # Position both command ring and completion cursor at 13 (mod 16) so C+1=5 commands wrap 13,14,15,0,1.
+        # Position both command ring (mod 16) and demand completion cursor (low 32 bits, mod 16) at 13
+        # so C+1=5 commands wrap across 13, 14, 15, 0, 1.
         worker.stop()
         tail_now = struct.unpack_from("<Q", control.host_view.numpy(), 64)[0]
         target_tail = ((tail_now // ring_cap) + 1) * ring_cap + 13
         struct.pack_into("<Q", control.host_view.numpy(), 64, target_tail)
         struct.pack_into("<Q", control.host_view.numpy(), 128, target_tail)
         worker.initial_ring_pos = target_tail
-        state[2][11] = ((int(state[2][11].item()) // comp_slots) + 1) * comp_slots + 13
+        packed_cur = int(state[2][11].item())
+        bg_cur = (packed_cur >> 32) & 0xFFFFFFFF
+        state[2][11] = (bg_cur << 32) | 13
         worker._stop.clear()
         worker.set_worker_state(STATE_RUNNING)
         worker.start()
@@ -863,12 +933,12 @@ def test_cuda_abi_v1_ring_wrap_and_out_of_order_completions(
         layer_scales = (impl.a1_gscale, impl.w1_alphas, impl.a2_gscale, impl.w2_alphas)
         cmds_before = len(worker.commands_seen)
 
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_demand_and_remap(
                 *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
                 0, E, s_active, -1, -1,
                 state[22], state[23], state[24], state[25], state[26], state[27], active[5],
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
             mod.tiered_moe_wait_and_gather(
                 state[0], state[1], state[2], device_pool,
@@ -948,7 +1018,7 @@ def test_cuda_canonical_format_lifecycle_d2h_h2d_dual_write_and_unused_speculati
     compute_stream = torch.cuda.Stream(device=device)
     worker.start()
     try:
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_init(
                 state[0], state[1], state[2], layer_weights, priority_order,
                 *state[3:22], status_out,
@@ -957,6 +1027,7 @@ def test_cuda_canonical_format_lifecycle_d2h_h2d_dual_write_and_unused_speculati
                 device_pool, staging[0], staging[1],
                 C, layout.atom_bytes, layout.sfb_aligned_bytes,
                 layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                state[28],
             )
         compute_stream.synchronize()
         assert int(status_out.item()) == 0
@@ -971,19 +1042,19 @@ def test_cuda_canonical_format_lifecycle_d2h_h2d_dual_write_and_unused_speculati
             r_wts = torch.full_like(r_ids, 0.5, dtype=torch.float32)
             out_ids = torch.full_like(r_ids, -1)
             out_wts = torch.full_like(r_wts, -1.0)
-            with torch.cuda.stream(compute_stream):
+            with _ordered_stream(compute_stream):
                 mod.tiered_moe_demand_and_remap(
                     *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
                     0, E, s_active, -1, -1,
                     state[22], state[23], state[24], state[25], state[26], state[27], active[5],
-                    C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                    C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
                 )
             compute_stream.synchronize()
 
         def wait_and_verify():
             for buf in staging[:4]:
                 buf.zero_()
-            with torch.cuda.stream(compute_stream):
+            with _ordered_stream(compute_stream):
                 mod.tiered_moe_wait_and_gather(
                     state[0], state[1], state[2], device_pool,
                     state[3], state[4], state[5], state[6], state[9], state[10],
@@ -1069,22 +1140,22 @@ def test_cuda_canonical_format_lifecycle_d2h_h2d_dual_write_and_unused_speculati
         r_wts_11 = torch.tensor([[1.0]], dtype=torch.float32, device=device)
         out_ids_11 = torch.full_like(r_ids_11, -1)
         out_wts_11 = torch.full_like(r_wts_11, -1.0)
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_demand_and_wait(
                 *state[:22], r_ids_11, r_wts_11, None, out_ids_11, out_wts_11, *active[:5],
                 0, E, s_active, -1, -1,
                 state[22], state[23], state[24], state[25], state[26], state[27], active[5],
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
         compute_stream.synchronize()
         worker.wait_idle()
         # Retire expert 11 into RAM, then promote into a persistent VRAM slot WITHOUT gathering (needs_unpack == 1!).
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_demand_and_wait(
                 *state[:22], r_ids_11, r_wts_11, None, out_ids_11, out_wts_11, *active[:5],
                 0, E, s_active, -1, -1,
                 state[22], state[23], state[24], state[25], state[26], state[27], active[5],
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
         compute_stream.synchronize()
         worker.wait_idle()
@@ -1167,7 +1238,7 @@ def test_cuda_prefill_prefetch_tile_multi_extent_and_demand_hit(
     compute_stream = torch.cuda.Stream(device=device)
     worker.start()
     try:
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_init(
                 state[0], state[1], state[2], layer_weights, priority_order,
                 *state[3:22], status_out,
@@ -1176,6 +1247,7 @@ def test_cuda_prefill_prefetch_tile_multi_extent_and_demand_hit(
                 device_pool, staging[0], staging[1],
                 C, layout.atom_bytes, layout.sfb_aligned_bytes,
                 layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                state[28],
             )
         compute_stream.synchronize()
         assert int(status_out.item()) == 0
@@ -1184,7 +1256,7 @@ def test_cuda_prefill_prefetch_tile_multi_extent_and_demand_hit(
         route_wts = torch.full_like(route_ids, 0.5, dtype=torch.float32)
         cmds_before = len(worker.commands_seen)
 
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_prefill_prefetch_tile(
                 state[0], state[1], state[2],
                 state[3], state[4],
@@ -1195,7 +1267,7 @@ def test_cuda_prefill_prefetch_tile_multi_extent_and_demand_hit(
                 route_ids, None,
                 0, E, 4, 8,
                 state[22], state[23], state[24], state[25], state[26], state[27],
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
         compute_stream.synchronize()
         worker.wait_idle()
@@ -1213,12 +1285,12 @@ def test_cuda_prefill_prefetch_tile_multi_extent_and_demand_hit(
         out_wts = torch.full_like(route_wts, -1.0)
         impl = prepared._impl
         layer_scales = (impl.a1_gscale, impl.w1_alphas, impl.a2_gscale, impl.w2_alphas)
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_demand_and_remap(
                 *state[:22], route_ids, route_wts, None, out_ids, out_wts, *active[:5],
                 0, E, s_active, 4, 8,
                 state[22], state[23], state[24], state[25], state[26], state[27], active[5],
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
             mod.tiered_moe_wait_and_gather(
                 state[0], state[1], state[2], device_pool,
@@ -1277,7 +1349,7 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
     compute_stream = torch.cuda.Stream(device=device)
     worker.start()
     try:
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_init(
                 state[0], state[1], state[2], layer_weights, priority_order,
                 *state[3:22], status_out,
@@ -1286,6 +1358,7 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
                 device_pool, staging[0], staging[1],
                 C, layout.atom_bytes, layout.sfb_aligned_bytes,
                 layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                state[28],
             )
         compute_stream.synchronize()
         assert int(status_out.item()) == 0
@@ -1302,14 +1375,15 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
         r_wts = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=device)
         out_ids = torch.full_like(r_ids, -1)
         out_wts = torch.full_like(r_wts, -1.0)
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_demand_and_wait(
                 *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
                 0, E, s_active, -1, -1,
                 state[22], state[23], state[24], state[25], state[26], state[27], active[5],
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
         compute_stream.synchronize()
+        assert active[2][:2].cpu().tolist() == [-1, -1]  # gather_src_slots invalidated on failed submit
         assert active[3][:2].cpu().tolist() == [-1, -1]  # wait_comp_slots must NOT publish fake 0
         assert active[4][:2].cpu().tolist() == [0, 0]
         assert active[5][:2].cpu().tolist() == [0, 0]
@@ -1332,7 +1406,7 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
         wave_rslots = torch.full((2 * wave_cap,), 99, dtype=torch.int32, device=device)
         wave_n_cmds = torch.full((2 * wave_cap,), 99, dtype=torch.uint8, device=device)
 
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_prefill_plan(
                 state[0], state[1], state[2],
                 state[3], state[4],
@@ -1344,7 +1418,7 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
                 wave_slots, wave_comp, wave_cookies, wave_rslots,
                 0, E, wave_cap,
                 state[22], state[23], state[24], state[25], state[26], state[27], wave_n_cmds,
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
             mod.tiered_moe_prefill_wave_prepare(
                 state[0], state[1], state[2],
@@ -1355,7 +1429,7 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
                 wave_slots, wave_comp, wave_cookies, wave_rslots,
                 0, E, 0, wave_cap,
                 state[22], state[23], state[24], state[26], state[27], wave_n_cmds,
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
         compute_stream.synchronize()
         assert int(cold_count.item()) == 2
@@ -1376,7 +1450,7 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
         bias_dma = torch.full((E,), -10.0, dtype=torch.float32, device=device)
         bias_dma[6] = 10.0   # RAM hit -> triggers exclusive D2H direct-promotion branch (predictor_int8.cu:2979)
         bias_dma[12] = 9.0   # Disk miss -> triggers DISK_TO_DEV branch
-        with torch.cuda.stream(compute_stream):
+        with _ordered_stream(compute_stream):
             mod.tiered_moe_direct_prefetch(
                 *state[:22],
                 h_in, nv, logits_scratch,
@@ -1384,7 +1458,7 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
                 None, None, -1, 0,
                 1, 1, 48,
                 state[22], state[23], state[24], state[25], state[26], state[27],
-                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
             )
         compute_stream.synchronize()
         assert struct.unpack_from("<Q", control.host_view.numpy(), 64)[0] == tail_before
@@ -1393,3 +1467,539 @@ def test_cuda_fault_injection_worker_stopped_no_corruption_or_hang(tmp_path: Pat
     finally:
         worker.stop()
         control.close()
+
+
+@pytest.mark.parametrize("use_device_completions", [True, False])
+def test_cuda_completion_slot_ownership_prevents_early_reuse_race(
+    tmp_path: Path, kernel_mod, use_device_completions: bool,
+):
+    """Demand groups exceeding completion partition wait for live slots; bg prefetch stops cleanly."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    H, I_local, E = 256, 512, 8
+    prepared, _, _, _, _ = _make_b12x_w4a8_layer(device=device, E=E, H=H, I_local=I_local, seed=919)
+    packer, dir_path, seg_paths = _build_canonical_pack_for_layers(
+        tmp_path / f"comp_owner_dev{int(use_device_completions)}",
+        [prepared], H=H, I_local=I_local, world_size=1, lcm_shards=4,
+    )
+    layout = packer.layout
+    assert layout is not None and layout.atoms_per_expert == 4  # C+1 = 5 cmds/expert
+    C = layout.atoms_per_expert
+    ring_cap = 64
+    comp_slots = 32  # demand partition = [0..15] (16 slots); 4 cold experts need 20 > 16 slots!
+    demand_half = comp_slots // 2
+    s_active = 4
+
+    control, device_pool, status_out, layer_weights, priority_order, state, active, staging = _alloc_canonical_harness(
+        device=device, L=1, E=E, slab_bytes=layout.slab_bytes, vram_slots=6, s_active=s_active,
+        b_w1=layout.b_w1, b_w2=layout.b_w2, b_w1s=layout.b_w1s, b_w2s=layout.b_w2s,
+        ring_capacity=ring_cap, completion_slots=comp_slots,
+    )
+    worker = _CanonicalHostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        dir_path=dir_path, seg_paths=seg_paths, host_pool_bytes=0,
+        ring_capacity=ring_cap, completion_slots=comp_slots,
+        use_device_completions=use_device_completions,
+        reverse_group_order=True,
+        reverse_batch_groups=True,
+        delay_first_group_s=0.015,
+    )
+    compute_stream = torch.cuda.Stream(device=device)
+    worker.start()
+    try:
+        with _ordered_stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:22], status_out,
+                1, E, layout.slab_bytes, E, E, s_active, s_active,
+                state[22], state[23], state[24], state[25], state[26], state[27],
+                device_pool, staging[0], staging[1],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                state[28],
+            )
+        compute_stream.synchronize()
+        assert int(status_out.item()) == 0
+        worker.wait_idle()
+
+        # Reset demand cursor to 0 (keeping bg cursor intact) so Group 0..2 take [0..14] and Group 3
+        # wraps onto [15, 0, 1, 2, 3], colliding with Group 0's delayed slots [0, 1, 2, 3].
+        packed_cur = int(state[2][11].item())
+        state[2][11] = packed_cur & ~0xFFFFFFFF
+        worker.fetched_events.clear()
+        worker.completed_events.clear()
+        worker._first_group_delayed = False
+        cmds_before = len(worker.commands_seen)
+
+        # 4 cold disk experts in one batch (experts 0, 1 are warm; 4, 5, 6, 7 are cold).
+        for e in (4, 5, 6, 7):
+            assert int(state[3][e].item()) == -1
+        r_ids = torch.tensor([[4, 5], [6, 7]], dtype=torch.int32, device=device)
+        r_wts = torch.full_like(r_ids, 0.5, dtype=torch.float32)
+        out_ids = torch.full_like(r_ids, -1)
+        out_wts = torch.full_like(r_wts, -1.0)
+        impl = prepared._impl
+        layer_scales = (impl.a1_gscale, impl.w1_alphas, impl.a2_gscale, impl.w2_alphas)
+
+        with _ordered_stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
+                0, E, s_active, -1, -1,
+                state[22], state[23], state[24], state[25], state[26], state[27], active[5],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
+            )
+            mod.tiered_moe_wait_and_gather(
+                state[0], state[1], state[2], device_pool,
+                state[3], state[4], state[5], state[6], state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                *active[:5], *staging, *layer_scales,
+                0, E, layout.slab_bytes, layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s,
+                state[22], state[23], state[24], state[25], state[27], active[5],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, H, layout.i_atom, int(layout.n64_repack),
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+
+        issued = worker.commands_seen[cmds_before:]
+        assert len(issued) == 4 * (C + 1)
+        assert all(0 <= c[2] < demand_half for c in issued)
+
+        # Group 3 reuses slots 0..3; verify every Group 0 completion on slots 0..3 occurred strictly
+        # BEFORE the worker ever fetched Group 3's command for that same slot.
+        grp0_cookie = issued[0][6]
+        grp3_cookie = issued[3 * (C + 1)][6]
+        assert grp3_cookie > grp0_cookie
+        grp0_done = {slot: seq for seq, slot, sig in worker.completed_events if sig == grp0_cookie}
+        grp3_fetch = {slot: seq for seq, slot, sig in worker.fetched_events if sig == grp3_cookie}
+        for slot in (0, 1, 2, 3):
+            assert slot in grp0_done and slot in grp3_fetch
+            assert grp0_done[slot] < grp3_fetch[slot], (
+                f"slot {slot} reused by group 3 before group 0 completed: "
+                f"done={grp0_done[slot]} fetch={grp3_fetch[slot]}"
+            )
+
+        # All 4 cold experts must unpack bit-exact.
+        u = int(active[0].item())
+        assert u == 4
+        ref_w1 = impl.w1_fp4.contiguous().view(torch.uint8).reshape(E, -1)
+        ref_w2 = impl.w2_fp4.contiguous().view(torch.uint8).reshape(E, -1)
+        ref_w1s = impl.w1_blockscale.contiguous().view(torch.uint8).reshape(E, -1)
+        ref_w2s = impl.w2_blockscale.contiguous().view(torch.uint8).reshape(E, -1)
+        for pos, e in enumerate(active[1][:u].cpu().tolist()):
+            assert torch.equal(staging[0][pos], ref_w1[e])
+            assert torch.equal(staging[1][pos], ref_w2[e])
+            assert torch.equal(staging[2][pos], ref_w1s[e])
+            assert torch.equal(staging[3][pos], ref_w2s[e])
+    finally:
+        worker.stop()
+        control.close()
+
+    # Background non-blocking partition: with comp_slots=16 (bg=[8..15], 8 slots) and C=4 (5 cmds/expert),
+    # pausing completions must allow 1 bg expert (5 slots) and cleanly abort the 2nd (would wrap onto slot 8).
+    # Use E_bg=16 and n_tok=4 so both cold experts comfortably exceed the z-margin score gate (1.35).
+    E_bg = 16
+    prepared_bg, _, _, _, _ = _make_b12x_w4a8_layer(device=device, E=E_bg, H=H, I_local=I_local, seed=929)
+    packer_bg, dir_path_bg, seg_paths_bg = _build_canonical_pack_for_layers(
+        tmp_path / f"comp_owner_bg_dev{int(use_device_completions)}",
+        [prepared_bg], H=H, I_local=I_local, world_size=1, lcm_shards=4,
+    )
+    layout_bg = packer_bg.layout
+    assert layout_bg is not None and layout_bg.atoms_per_expert == C
+    comp_bg = 16
+    control2, device_pool2, status_out2, lw2, po2, state2, active2, staging2 = _alloc_canonical_harness(
+        device=device, L=1, E=E_bg, slab_bytes=layout_bg.slab_bytes, vram_slots=8, s_active=4,
+        b_w1=layout_bg.b_w1, b_w2=layout_bg.b_w2, b_w1s=layout_bg.b_w1s, b_w2s=layout_bg.b_w2s,
+        ring_capacity=64, completion_slots=comp_bg,
+    )
+    pause_evt = threading.Event()
+    worker2 = _CanonicalHostTransferWorker(
+        control=control2, device_pool=device_pool2, device_completions=state2[1],
+        dir_path=dir_path_bg, seg_paths=seg_paths_bg, host_pool_bytes=0,
+        ring_capacity=64, completion_slots=comp_bg, use_device_completions=use_device_completions,
+        pause_event=pause_evt,
+    )
+    worker2.start()
+    try:
+        with _ordered_stream(compute_stream):
+            mod.tiered_moe_init(
+                state2[0], state2[1], state2[2], lw2, po2,
+                *state2[3:22], status_out2,
+                1, E_bg, layout_bg.slab_bytes, E_bg, E_bg, 4, 4,
+                state2[22], state2[23], state2[24], state2[25], state2[26], state2[27],
+                device_pool2, staging2[0], staging2[1],
+                C, layout_bg.atom_bytes, layout_bg.sfb_aligned_bytes,
+                layout_bg.b_w1, layout_bg.b_w2, H, layout_bg.i_atom, int(layout_bg.n64_repack),
+                state2[28],
+            )
+        compute_stream.synchronize()
+        worker2.wait_idle()
+
+        pause_evt.set()  # Worker stays STATE_RUNNING, but leaves completions unsignaled.
+        tail_before = struct.unpack_from("<Q", control2.host_view.numpy(), 64)[0]
+        h_in = torch.ones((4, H), dtype=torch.bfloat16, device=device)
+        nv = torch.tensor([4], dtype=torch.int32, device=device)
+        logits_scratch = torch.zeros((2 * 8 * E_bg,), dtype=torch.float32, device=device)
+        w_router = torch.zeros((E_bg, H), dtype=torch.bfloat16, device=device)
+        bias_dma = torch.full((E_bg,), -10.0, dtype=torch.float32, device=device)
+        bias_dma[14] = 10.0
+        bias_dma[15] = 9.0
+        with _ordered_stream(compute_stream):
+            mod.tiered_moe_direct_prefetch(
+                *state2[:22],
+                h_in, nv, logits_scratch,
+                w_router, bias_dma, 0, 2,
+                None, None, -1, 0,
+                1, 1, 48,
+                state2[22], state2[23], state2[24], state2[25], state2[26], state2[27],
+                C, layout_bg.atom_bytes, layout_bg.sfb_aligned_bytes, state2[28],
+            )
+        compute_stream.synchronize()
+        tail_after = struct.unpack_from("<Q", control2.host_view.numpy(), 64)[0]
+        # Only 1 of the 2 cold experts (5 cmds) could fit in the 8-slot bg partition without colliding.
+        assert tail_after - tail_before == C + 1
+        assert int(state2[5][14].item()) >= 0
+        assert int(state2[5][15].item()) == -1
+        pause_evt.clear()
+        worker2.wait_idle()
+    finally:
+        pause_evt.clear()
+        worker2.stop()
+        control2.close()
+
+
+def test_cuda_mid_group_worker_stop_blocks_gather_and_writeback(tmp_path: Path, kernel_mod):
+    """Worker stopping mid-group prevents partial unpack, prevents device_pool writeback, and keeps slot invalid."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    H, I_local, E = 256, 512, 8
+    prepared, _, _, _, _ = _make_b12x_w4a8_layer(device=device, E=E, H=H, I_local=I_local, seed=920)
+    packer, dir_path, seg_paths = _build_canonical_pack_for_layers(
+        tmp_path / "mid_group_stop", [prepared], H=H, I_local=I_local, world_size=1, lcm_shards=4,
+    )
+    layout = packer.layout
+    assert layout is not None and layout.atoms_per_expert == 4  # C+1 = 5 cmds per cold expert
+    C = layout.atoms_per_expert
+    s_active = 4
+
+    control, device_pool, status_out, layer_weights, priority_order, state, active, staging = _alloc_canonical_harness(
+        device=device, L=1, E=E, slab_bytes=layout.slab_bytes, vram_slots=6, s_active=s_active,
+        b_w1=layout.b_w1, b_w2=layout.b_w2, b_w1s=layout.b_w1s, b_w2s=layout.b_w2s,
+        ring_capacity=64, completion_slots=64,
+    )
+    worker = _CanonicalHostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        dir_path=dir_path, seg_paths=seg_paths, host_pool_bytes=0,
+        ring_capacity=64, completion_slots=64, use_device_completions=True,
+    )
+    compute_stream = torch.cuda.Stream(device=device)
+    worker.start()
+    try:
+        with _ordered_stream(compute_stream):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], layer_weights, priority_order,
+                *state[3:22], status_out,
+                1, E, layout.slab_bytes, E, E, s_active, s_active,
+                state[22], state[23], state[24], state[25], state[26], state[27],
+                device_pool, staging[0], staging[1],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                state[28],
+            )
+        compute_stream.synchronize()
+        assert int(status_out.item()) == 0
+        worker.wait_idle()
+
+        # Reconfigure worker to execute ONLY 2 of 5 commands for the next cold miss, snapshot device_pool, then stop.
+        worker.stop()
+        # Fill bypass slots (vram_slots=6, persist=2, bypass=[2..5]) with sentinel 0xA5 and staging with 0xCC.
+        device_pool[2:].fill_(0xA5)
+        for buf in staging[:4]:
+            buf.fill_(0xCC)
+        for buf in staging[4:]:
+            buf.fill_(7.0)
+        pool_snapshot_at_stop: dict[str, torch.Tensor] = {}
+
+        def _capture_partial_pool():
+            pool_snapshot_at_stop["pool"] = device_pool.clone()
+
+        tail_now = struct.unpack_from("<Q", control.host_view.numpy(), 64)[0]
+        worker.initial_ring_pos = tail_now
+        worker.stop_after_commands = 2
+        worker.on_before_stop = _capture_partial_pool
+        worker._stop.clear()
+        worker.set_worker_state(STATE_RUNNING)
+        worker.start()
+
+        # Batch mixes one warm VRAM hit (expert 0) and one cold disk miss (expert 7).
+        assert int(state[3][0].item()) >= 0 and int(state[3][7].item()) == -1
+        r_ids = torch.tensor([[0, 7]], dtype=torch.int32, device=device)
+        r_wts = torch.tensor([[0.5, 0.5]], dtype=torch.float32, device=device)
+        out_ids = torch.full_like(r_ids, -1)
+        out_wts = torch.full_like(r_wts, -1.0)
+        impl = prepared._impl
+        layer_scales = (impl.a1_gscale, impl.w1_alphas, impl.a2_gscale, impl.w2_alphas)
+
+        with _ordered_stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
+                0, E, s_active, -1, -1,
+                state[22], state[23], state[24], state[25], state[26], state[27], active[5],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
+            )
+            mod.tiered_moe_wait_and_gather(
+                state[0], state[1], state[2], device_pool,
+                state[3], state[4], state[5], state[6], state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                *active[:5], *staging, *layer_scales,
+                0, E, layout.slab_bytes, layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s,
+                state[22], state[23], state[24], state[25], state[27], active[5],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, H, layout.i_atom, int(layout.n64_repack),
+            )
+        compute_stream.synchronize()
+
+        assert "pool" in pool_snapshot_at_stop
+        u = int(active[0].item())
+        assert u == 2
+        eids = active[1][:u].cpu().tolist()
+        pos_warm = eids.index(0)
+        pos_cold = eids.index(7)
+
+        # Failed cold expert must be invalidated (gather_src_slots == -1), zeroed in staging,
+        # NOT promoted to VRAM, NOT cleared of needs_unpack, and NOT written back into device_pool.
+        assert int(active[2][pos_cold].item()) == -1
+        assert int(state[3][7].item()) == -1
+        assert int(state[5][7].item()) == -1
+        for buf in staging[:4]:
+            assert torch.all(buf[pos_cold] == 0)
+        for buf in staging[4:]:
+            assert float(buf[pos_cold].item()) == 0.0
+        # The bypass slot targeted by expert 7 must remain bit-identical to the pre-writeback partial state
+        # and keep vram_slot_needs_unpack == 1 (never marked packed).
+        assert torch.equal(device_pool, pool_snapshot_at_stop["pool"])
+        bypass_slot = 2  # first bypass slot in [2..5]
+        assert int(state[27][bypass_slot].item()) == 1
+        assert int(state[13][bypass_slot].item()) == -1
+
+        # The warm expert in the same batch must still gather bit-exact.
+        ref_w1 = impl.w1_fp4.contiguous().view(torch.uint8).reshape(E, -1)
+        ref_w2 = impl.w2_fp4.contiguous().view(torch.uint8).reshape(E, -1)
+        ref_w1s = impl.w1_blockscale.contiguous().view(torch.uint8).reshape(E, -1)
+        ref_w2s = impl.w2_blockscale.contiguous().view(torch.uint8).reshape(E, -1)
+        assert int(active[2][pos_warm].item()) >= 0
+        assert torch.equal(staging[0][pos_warm], ref_w1[0])
+        assert torch.equal(staging[1][pos_warm], ref_w2[0])
+        assert torch.equal(staging[2][pos_warm], ref_w1s[0])
+        assert torch.equal(staging[3][pos_warm], ref_w2s[0])
+
+        # Also verify failed submission (worker already stopped) followed by wait_and_gather zeroes staging.
+        for buf in staging[:4]:
+            buf.fill_(0xDD)
+        with _ordered_stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
+                0, E, s_active, -1, -1,
+                state[22], state[23], state[24], state[25], state[26], state[27], active[5],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
+            )
+            mod.tiered_moe_wait_and_gather(
+                state[0], state[1], state[2], device_pool,
+                state[3], state[4], state[5], state[6], state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                *active[:5], *staging, *layer_scales,
+                0, E, layout.slab_bytes, layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s,
+                state[22], state[23], state[24], state[25], state[27], active[5],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes, H, layout.i_atom, int(layout.n64_repack),
+            )
+        compute_stream.synchronize()
+        assert int(active[2][pos_cold].item()) == -1
+        for buf in staging[:4]:
+            assert torch.all(buf[pos_cold] == 0)
+        assert torch.equal(device_pool, pool_snapshot_at_stop["pool"])
+    finally:
+        worker.stop()
+        control.close()
+
+
+def test_cuda_device_pool_mutation_eager_vs_torch_compile_cold_miss(
+    tmp_path: Path, kernel_mod, kernel_cache_dir: Path,
+):
+    """Declare device_pool mutation so torch.compile observes unpacked writeback with stable pool storage."""
+    from hyperflare_recipes.components.tiered_moe import ops as _tiered_ops  # noqa: F401 - registers custom ops
+
+    # Verify custom_op schemas declare device_pool as mutable.
+    wag_schema = torch.ops.flare.tiered_moe_wait_and_gather.default._schema
+    tp_schema = torch.ops.flare.tiered_moe_tile_prepare.default._schema
+    assert any(
+        arg.name == "device_pool" and arg.alias_info is not None and arg.alias_info.is_write
+        for arg in wag_schema.arguments
+    )
+    assert any(
+        arg.name == "device_pool" and arg.alias_info is not None and arg.alias_info.is_write
+        for arg in tp_schema.arguments
+    )
+
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    H, I_local, E = 256, 256, 14
+    prepared, _, _, _, _ = _make_b12x_w4a8_layer(device=device, E=E, H=H, I_local=I_local, seed=921)
+    packer, dir_path, seg_paths = _build_canonical_pack_for_layers(
+        tmp_path / "compile_mut", [prepared], H=H, I_local=I_local, world_size=2, lcm_shards=4,
+    )
+    layout = packer.layout
+    assert layout is not None and layout.atoms_per_expert == 2
+    C = layout.atoms_per_expert
+    s_active = 4
+    impl = prepared._impl
+    layer_scales = [impl.a1_gscale, impl.w1_alphas, impl.a2_gscale, impl.w2_alphas]
+    cache_dir_str = str(kernel_cache_dir)
+
+    def _run_cold_miss(*, op_name: str, use_compile: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        # vram_slots=12, s_active=4 -> bypass=4, persist=8 (clean_ring=2, warm=6 -> experts 0..5 in VRAM,
+        # slots 6..7 free; experts 6..7 in RAM with RAM_FMT_RAW so demand promotes expert 6 into slot 6/7).
+        control, device_pool, status_out, lw, po, state, active, staging = _alloc_canonical_harness(
+            device=device, L=1, E=E, slab_bytes=layout.slab_bytes, vram_slots=12, s_active=s_active,
+            b_w1=layout.b_w1, b_w2=layout.b_w2, b_w1s=layout.b_w1s, b_w2s=layout.b_w2s,
+            ring_capacity=64, completion_slots=64,
+        )
+        worker = _CanonicalHostTransferWorker(
+            control=control, device_pool=device_pool, device_completions=state[1],
+            dir_path=dir_path, seg_paths=seg_paths, host_pool_bytes=2 * layout.slab_bytes,
+            ring_capacity=64, completion_slots=64, use_device_completions=True,
+        )
+        worker.start()
+        try:
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], lw, po,
+                *state[3:22], status_out,
+                1, E, layout.slab_bytes, E, E, s_active, s_active,
+                state[22], state[23], state[24], state[25], state[26], state[27],
+                device_pool, staging[0], staging[1],
+                C, layout.atom_bytes, layout.sfb_aligned_bytes,
+                layout.b_w1, layout.b_w2, H, layout.i_atom, int(layout.n64_repack),
+                state[28],
+            )
+            torch.cuda.synchronize(device)
+            worker.wait_idle()
+
+            r_ids = torch.tensor([[6]], dtype=torch.int32, device=device)
+            r_wts = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+            out_ids = torch.full_like(r_ids, -1)
+            out_wts = torch.full_like(r_wts, -1.0)
+            state_reads = [state[0], state[1], *state[3:]]  # matches ops.py convention (dir_meta passed separately)
+            active_reads = [active[1], active[2], active[3], active[4], active[5]]
+            pool_ptr_before = int(device_pool.data_ptr())
+
+            if op_name == "wait_and_gather":
+                mod.tiered_moe_demand_and_remap(
+                    *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
+                    0, E, s_active, -1, -1,
+                    state[22], state[23], state[24], state[25], state[26], state[27], active[5],
+                    C, layout.atom_bytes, layout.sfb_aligned_bytes, state[28],
+                )
+                torch.cuda.synchronize(device)
+                worker.wait_idle()
+                target_slot = int(active[2][0].item())
+                assert target_slot in (6, 7) and int(state[27][target_slot].item()) == 1
+
+                def _fn(pool: torch.Tensor):
+                    before = pool[target_slot].clone()
+                    torch.ops.flare.tiered_moe_wait_and_gather(
+                        state[2], state_reads, pool,
+                        active[0], active_reads, staging, layer_scales,
+                        out_ids, out_ids,
+                        0, E, layout.slab_bytes, layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s,
+                        cache_dir_str,
+                        C, layout.atom_bytes, layout.sfb_aligned_bytes, H, layout.i_atom, int(layout.n64_repack),
+                    )
+                    after = pool[target_slot].clone()
+                    return before, after, staging[0][0].clone()
+            else:
+                def _fn(pool: torch.Tensor):
+                    # Capture persistent free slots [6..7] before and after tile_prepare promotes & unpacks expert 6.
+                    before = pool[6:8].clone()
+                    torch.ops.flare.tiered_moe_tile_prepare(
+                        state[2], state_reads, pool,
+                        active[0], active_reads, staging, layer_scales,
+                        r_ids, r_wts, None, out_ids, out_wts,
+                        0, E, s_active, -1, -1,
+                        layout.slab_bytes, layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s,
+                        cache_dir_str,
+                        C, layout.atom_bytes, layout.sfb_aligned_bytes, H, layout.i_atom, int(layout.n64_repack),
+                    )
+                    after = pool[6:8].clone()
+                    return before, after, staging[0][0].clone()
+
+            runner = torch.compile(_fn, fullgraph=True) if use_compile else _fn
+            before_bytes, after_bytes, stg0 = runner(device_pool)
+            torch.cuda.synchronize(device)
+            worker.wait_idle()
+            ptr_stable = int(device_pool.data_ptr()) == pool_ptr_before
+            return before_bytes.cpu(), after_bytes.cpu(), stg0.cpu(), ptr_stable
+        finally:
+            worker.stop()
+            control.close()
+
+    for op_name in ("wait_and_gather", "tile_prepare"):
+        eager_before, eager_after, eager_stg, eager_stable = _run_cold_miss(op_name=op_name, use_compile=False)
+        comp_before, comp_after, comp_stg, comp_stable = _run_cold_miss(op_name=op_name, use_compile=True)
+        assert eager_stable and comp_stable
+        assert not torch.equal(eager_before, eager_after), f"{op_name} must mutate device_pool slot"
+        assert torch.equal(comp_before, eager_before)
+        assert torch.equal(comp_after, eager_after)
+        assert torch.equal(comp_stg, eager_stg)
+
+
+def test_cuda_native_n64_geometry_and_atom_count_guards(tmp_path: Path, kernel_mod):
+    """Native CUDA bindings reject unaligned N64 geometry (144 rows) and atoms_per_expert > 254."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+
+    # 1. Resident repack with 144-row group (16-row tail) must raise RuntimeError cleanly.
+    w13 = torch.zeros((1, 2 * 144, 64), dtype=torch.uint8, device=device)
+    w2 = torch.zeros((1, 128, 72), dtype=torch.uint8, device=device)
+    s13 = torch.zeros((1, 2 * 144 * 64 // 4), dtype=torch.int32, device=device)
+    s2 = torch.zeros((1, 128 * 72 // 4), dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="multiple of 32"):
+        mod.tiered_moe_repack_w4a8_resident(w13, w2, s13, s2, 128, 144, 1, None)
+
+    # 2. Unpack from atoms with 144-row i_atom (16-row tail) and 4 KiB-aligned atom_bytes (H=512 -> 110592 = 27*4096)
+    #    must reject n64_repack=1 cleanly with a RuntimeError.
+    atom_bytes = 2 * 144 * 256 + 512 * 72
+    assert atom_bytes % 4096 == 0
+    raw = torch.zeros((1, atom_bytes), dtype=torch.uint8, device=device)
+    dst_w1 = torch.zeros((1, 2 * 144 * 256), dtype=torch.uint8, device=device)
+    dst_w2 = torch.zeros((1, 512 * 72), dtype=torch.uint8, device=device)
+    with pytest.raises(RuntimeError, match="multiple of 32"):
+        mod.tiered_moe_unpack_w4a8_from_atoms(raw, dst_w1, dst_w2, atom_bytes, 1, atom_bytes, 512, 144, 1)
+
+    # 3. atoms_per_expert = 255 exceeds uint8 transfer width (max 254) in native init and demand_and_remap.
+    control, device_pool, status_out, lw, po, state, active, staging = _alloc_canonical_harness(
+        device=device, L=1, E=2, slab_bytes=4096, vram_slots=4, s_active=2,
+        b_w1=1024, b_w2=1024, b_w1s=256, b_w2s=256,
+        ring_capacity=32, completion_slots=32,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="254|atoms_per_expert"):
+            mod.tiered_moe_init(
+                state[0], state[1], state[2], lw, po,
+                *state[3:22], status_out,
+                1, 2, 4096, 2, 2, 2, 2,
+                state[22], state[23], state[24], state[25], state[26], state[27],
+                device_pool, staging[0], staging[1],
+                255, 4096, 4096, 1024, 1024, 128, 64, 0,
+                state[28],
+            )
+        r_ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        r_wts = torch.ones((1, 1), dtype=torch.float32, device=device)
+        out_ids = torch.full_like(r_ids, -1)
+        out_wts = torch.full_like(r_wts, -1.0)
+        with pytest.raises(RuntimeError, match="254|atoms_per_expert"):
+            mod.tiered_moe_demand_and_remap(
+                *state[:22], r_ids, r_wts, None, out_ids, out_wts, *active[:5],
+                0, 2, 2, -1, -1,
+                state[22], state[23], state[24], state[25], state[26], state[27], active[5],
+                255, 4096, 4096, state[28],
+            )
+    finally:
+        control.close()
+

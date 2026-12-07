@@ -6,9 +6,83 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <torch/extension.h>
 #include <cstdint>
 
 namespace tiered_moe {
+
+inline void validate_w4a8_matrix_geometry(
+    int32_t rows,
+    int32_t group_rows,
+    int32_t k_dim,
+    int32_t n64_repack,
+    int64_t byte_count,
+    const char* label
+) {
+    TORCH_CHECK(rows > 0, label, ": rows must be positive, got ", rows);
+    TORCH_CHECK(group_rows > 0, label, ": group_rows must be positive, got ", group_rows);
+    TORCH_CHECK(rows % group_rows == 0, label, ": rows (", rows, ") must be divisible by group_rows (", group_rows, ")");
+    TORCH_CHECK(k_dim > 0 && (k_dim % 8) == 0, label, ": k_dim (", k_dim, ") must be a positive multiple of 8");
+    TORCH_CHECK(byte_count > 0 && (byte_count % 4) == 0, label, ": byte_count (", byte_count, ") must be a positive multiple of 4");
+    const int64_t logical_bytes = static_cast<int64_t>(rows) * static_cast<int64_t>(k_dim >> 1);
+    if (n64_repack != 0) {
+        TORCH_CHECK(
+            (group_rows % 32) == 0,
+            label, ": N64 repack requires group_rows (", group_rows, ") to be a multiple of 32");
+        TORCH_CHECK(
+            (k_dim % 32) == 0,
+            label, ": N64 repack requires k_dim (", k_dim, ") to be a multiple of 32");
+        TORCH_CHECK(
+            byte_count == logical_bytes,
+            label, ": N64 repack expects byte_count ", logical_bytes, ", got ", byte_count);
+    } else {
+        const int64_t nt = (static_cast<int64_t>(rows) + 255) / 256;
+        const int64_t kt = (static_cast<int64_t>(k_dim) + 127) / 128;
+        const int64_t padded_bytes = nt * 256 * kt * 64;
+        TORCH_CHECK(
+            byte_count == padded_bytes,
+            label, ": W4A8 RP layout expects byte_count ", padded_bytes, ", got ", byte_count);
+    }
+}
+
+inline void validate_canonical_unpack_geometry(
+    int32_t atoms_per_expert,
+    int64_t atom_bytes,
+    int64_t sfb_bytes,
+    int32_t hidden_size,
+    int32_t i_atom,
+    int32_t n64_repack,
+    int64_t b_w1,
+    int64_t b_w2,
+    const char* label
+) {
+    TORCH_CHECK(
+        atoms_per_expert >= 1 && atoms_per_expert <= 254,
+        label, ": atoms_per_expert must be in [1, 254], got ", atoms_per_expert);
+    TORCH_CHECK(
+        atom_bytes > 0 && (atom_bytes % 4096) == 0,
+        label, ": atom_bytes must be a positive multiple of 4096, got ", atom_bytes);
+    TORCH_CHECK(
+        sfb_bytes >= 0 && (sfb_bytes % 4096) == 0,
+        label, ": sfb_bytes must be a non-negative multiple of 4096, got ", sfb_bytes);
+    TORCH_CHECK(
+        hidden_size > 0 && (hidden_size % 8) == 0,
+        label, ": hidden_size must be a positive multiple of 8, got ", hidden_size);
+    TORCH_CHECK(
+        i_atom > 0 && (i_atom % 8) == 0,
+        label, ": i_atom must be a positive multiple of 8, got ", i_atom);
+    const int64_t I_local64 = static_cast<int64_t>(atoms_per_expert) * static_cast<int64_t>(i_atom);
+    TORCH_CHECK(I_local64 > 0 && I_local64 <= INT32_MAX / 2, label, ": I_local overflow: ", I_local64);
+    const int32_t I_local = static_cast<int32_t>(I_local64);
+    const int64_t expected_atom_bytes =
+        static_cast<int64_t>(i_atom) * static_cast<int64_t>(hidden_size)
+        + static_cast<int64_t>(hidden_size) * static_cast<int64_t>(i_atom >> 1);
+    TORCH_CHECK(
+        atom_bytes == expected_atom_bytes,
+        label, ": atom_bytes (", atom_bytes, ") != expected (", expected_atom_bytes, ")");
+    validate_w4a8_matrix_geometry(2 * I_local, I_local, hidden_size, n64_repack, b_w1, label);
+    validate_w4a8_matrix_geometry(hidden_size, hidden_size, I_local, n64_repack, b_w2, label);
+}
 
 __device__ __forceinline__ uint32_t load_canonical_w13_word(
     const uint8_t* __restrict__ raw_slot_ptr,

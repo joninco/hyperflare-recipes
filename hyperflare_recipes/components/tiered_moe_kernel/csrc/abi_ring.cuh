@@ -419,12 +419,24 @@ __device__ __forceinline__ void next_cookie_slot(
 
 constexpr uint8_t RAM_FMT_RAW = 0;
 constexpr uint8_t RAM_FMT_CANONICAL = 1;
+constexpr int32_t MAX_CANONICAL_ATOMS_PER_EXPERT = 254;  // n_cmds = atoms_per_expert + 1 <= 255 fits in uint8_t
 
 struct CanonicalAtomConfig {
-    int32_t atoms_per_expert;  // 0 = single-extent slab; >= 1 = C logical atoms + 1 SFB record
+    int32_t atoms_per_expert;  // 0 = single-extent slab; 1..254 = C logical atoms + 1 SFB record
     uint32_t atom_bytes;       // bytes per logical MXFP4 atom (multiple of 4096)
     uint32_t sfb_bytes;        // 4 KiB-aligned SFB record bytes
 };
+
+__device__ __host__ __forceinline__ bool canonical_atom_config_valid(const CanonicalAtomConfig& cfg) {
+    if (cfg.atoms_per_expert < 0 || cfg.atoms_per_expert > MAX_CANONICAL_ATOMS_PER_EXPERT) {
+        return false;
+    }
+    if (cfg.atoms_per_expert > 0) {
+        if (cfg.atom_bytes == 0u || (cfg.atom_bytes & 4095u) != 0u) return false;
+        if (cfg.sfb_bytes == 0u || (cfg.sfb_bytes & 4095u) != 0u) return false;
+    }
+    return true;
+}
 
 __device__ __host__ __forceinline__ uint8_t canonical_disk_cmds(const CanonicalAtomConfig& cfg) {
     return (cfg.atoms_per_expert > 0)
@@ -453,35 +465,84 @@ __device__ __forceinline__ uint32_t comp_group_slot(
     return half + ((base - half + k) % bg_len);
 }
 
-__device__ __forceinline__ void next_cookie_group(
+// Reserve `n_cmds` contiguous completion slots in the priority partition (`[0, half)` for
+// PRIO_DEMAND, `[half, comp_slots)` for background) without reusing any slot whose prior
+// command has not yet completed. When `comp_slot_expected != nullptr`, each candidate slot is
+// checked against its last issued cookie: non-blocking callers abort cleanly before mutating
+// any cursor or cookie; blocking callers flush uncommitted commands once and wait for the prior
+// owner to complete (aborting cleanly if the host worker stops).
+__device__ __forceinline__ bool acquire_cookie_group(
+    ControlHeader* hdr,
+    uint64_t ring_cap,
+    uint64_t* comp,
     uint32_t comp_slots,
+    bool is_dev,
+    uint64_t tail,
     int64_t* dir_meta,
+    uint64_t* comp_slot_expected,
     uint8_t n_cmds,
     uint32_t priority,
+    bool blocking,
     uint32_t& out_cslot_base,
     uint64_t& out_cookie
 ) {
-    const uint64_t c = static_cast<uint64_t>(++dir_meta[9]);
     const uint32_t half = comp_slots >> 1;
     const uint32_t bg_len = comp_slots - half;
+    const uint32_t part_len = (priority == PRIO_DEMAND) ? half : bg_len;
     const uint32_t count = (n_cmds > 0) ? static_cast<uint32_t>(n_cmds) : 1u;
+    if (count > part_len) {
+        return false;
+    }
     const uint64_t packed = static_cast<uint64_t>(dir_meta[11]);
+    uint32_t cur = (priority == PRIO_DEMAND)
+        ? static_cast<uint32_t>(packed & 0xffffffffULL)
+        : static_cast<uint32_t>(packed >> 32);
+    if (cur >= part_len) cur = 0;
+    const uint32_t base = (priority == PRIO_DEMAND) ? cur : (half + cur);
+
+    if (comp_slot_expected != nullptr) {
+        const uint64_t cur_cookie = static_cast<uint64_t>(dir_meta[9]);
+        const uint64_t cur_gen_mask = cur_cookie & 0x7fffff0000000000ULL;
+        bool flushed = false;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t slot = comp_group_slot(comp_slots, base, k);
+            const uint64_t prev = comp_slot_expected[slot];
+            const bool prev_live = (prev > 0)
+                && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
+                && (prev <= cur_cookie);
+            if (prev_live && ld_comp_u64(comp + slot, is_dev) < prev) {
+                if (!blocking) {
+                    return false;
+                }
+                if (!flushed) {
+                    commit_ring_tail(hdr, ring_cap, tail);
+                    flushed = true;
+                }
+                if (!wait_cookie(hdr, comp, slot, prev, is_dev)) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    const uint64_t c = static_cast<uint64_t>(++dir_meta[9]);
+    const uint32_t next_cur = (cur + count) % part_len;
     if (priority == PRIO_DEMAND) {
-        uint32_t cur = static_cast<uint32_t>(packed & 0xffffffffULL);
-        if (cur >= half) cur = 0;
-        out_cslot_base = cur;
-        const uint32_t next_cur = (cur + count) % half;
         dir_meta[11] = static_cast<int64_t>(
             (packed & 0xffffffff00000000ULL) | static_cast<uint64_t>(next_cur));
     } else {
-        uint32_t cur = static_cast<uint32_t>(packed >> 32);
-        if (cur >= bg_len) cur = 0;
-        out_cslot_base = half + cur;
-        const uint32_t next_cur = (cur + count) % bg_len;
         dir_meta[11] = static_cast<int64_t>(
             (packed & 0x00000000ffffffffULL) | (static_cast<uint64_t>(next_cur) << 32));
     }
+    if (comp_slot_expected != nullptr) {
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t slot = comp_group_slot(comp_slots, base, k);
+            comp_slot_expected[slot] = c;
+        }
+    }
+    out_cslot_base = base;
     out_cookie = c;
+    return true;
 }
 
 // Check that all `n_cmds` contiguous completion slots starting at `base` (within its partition)
@@ -525,10 +586,14 @@ __device__ __forceinline__ bool wait_cookie_group(
 }
 
 // Stage 1 (legacy) or C + 1 (canonical) DISK_TO_DEV commands into `dst_vram` (with optional dual-write
-// into `dst_rslot` when `dst_rslot >= 0`, else bounce). All-or-nothing on ring space when `!blocking`.
+// into `dst_rslot` when `dst_rslot >= 0`, else bounce). All-or-nothing on ring and completion slots.
 __device__ __forceinline__ bool submit_expert_disk_to_dev(
     ControlHeader* hdr,
     uint64_t ring_cap,
+    uint64_t* comp,
+    uint32_t comp_slots,
+    bool is_dev,
+    uint64_t* comp_slot_expected,
     uint64_t& tail,
     uint64_t& cached_head,
     int64_t* dir_meta,
@@ -546,17 +611,20 @@ __device__ __forceinline__ bool submit_expert_disk_to_dev(
     uint64_t& out_cookie,
     uint8_t& out_n_cmds
 ) {
-    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
+    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING || !canonical_atom_config_valid(cfg)) {
         return false;
     }
     const uint8_t n_cmds = canonical_disk_cmds(cfg);
     if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, n_cmds, blocking)) {
         return false;
     }
-    const uint32_t comp_slots = hdr->completion_slots;
     uint32_t cslot_base = 0;
     uint64_t cookie = 0;
-    next_cookie_group(comp_slots, dir_meta, n_cmds, priority, cslot_base, cookie);
+    if (!acquire_cookie_group(
+            hdr, ring_cap, comp, comp_slots, is_dev, tail, dir_meta, comp_slot_expected,
+            n_cmds, priority, blocking, cslot_base, cookie)) {
+        return false;
+    }
 
     const uint64_t dev_base = static_cast<uint64_t>(dst_vram) * static_cast<uint64_t>(slab_bytes);
     const bool dual_ram = (dst_rslot >= 0);
@@ -623,6 +691,10 @@ __device__ __forceinline__ bool submit_expert_disk_to_dev(
 __device__ __forceinline__ bool submit_expert_disk_to_host(
     ControlHeader* hdr,
     uint64_t ring_cap,
+    uint64_t* comp,
+    uint32_t comp_slots,
+    bool is_dev,
+    uint64_t* comp_slot_expected,
     uint64_t& tail,
     uint64_t& cached_head,
     int64_t* dir_meta,
@@ -638,17 +710,20 @@ __device__ __forceinline__ bool submit_expert_disk_to_host(
     uint64_t& out_cookie,
     uint8_t& out_n_cmds
 ) {
-    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
+    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING || !canonical_atom_config_valid(cfg)) {
         return false;
     }
     const uint8_t n_cmds = canonical_disk_cmds(cfg);
     if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, n_cmds, blocking)) {
         return false;
     }
-    const uint32_t comp_slots = hdr->completion_slots;
     uint32_t cslot_base = 0;
     uint64_t cookie = 0;
-    next_cookie_group(comp_slots, dir_meta, n_cmds, priority, cslot_base, cookie);
+    if (!acquire_cookie_group(
+            hdr, ring_cap, comp, comp_slots, is_dev, tail, dir_meta, comp_slot_expected,
+            n_cmds, priority, blocking, cslot_base, cookie)) {
+        return false;
+    }
 
     const uint64_t host_base = static_cast<uint64_t>(dst_rslot) * static_cast<uint64_t>(slab_bytes);
     if (cfg.atoms_per_expert <= 0) {
@@ -708,6 +783,10 @@ __device__ __forceinline__ bool submit_expert_disk_to_host(
 __device__ __forceinline__ bool submit_expert_host_to_dev(
     ControlHeader* hdr,
     uint64_t ring_cap,
+    uint64_t* comp,
+    uint32_t comp_slots,
+    bool is_dev,
+    uint64_t* comp_slot_expected,
     uint64_t& tail,
     uint64_t& cached_head,
     int64_t* dir_meta,
@@ -733,7 +812,11 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
     }
     uint32_t cslot = 0;
     uint64_t cookie = 0;
-    next_cookie_group(hdr->completion_slots, dir_meta, 1, priority, cslot, cookie);
+    if (!acquire_cookie_group(
+            hdr, ring_cap, comp, comp_slots, is_dev, tail, dir_meta, comp_slot_expected,
+            1, priority, blocking, cslot, cookie)) {
+        return false;
+    }
 
     TransferCommand cmd{};
     cmd.opcode = OPCODE_HOST_TO_DEV;
@@ -764,6 +847,10 @@ __device__ __forceinline__ bool submit_expert_host_to_dev(
 __device__ __forceinline__ bool submit_expert_dev_to_host(
     ControlHeader* hdr,
     uint64_t ring_cap,
+    uint64_t* comp,
+    uint32_t comp_slots,
+    bool is_dev,
+    uint64_t* comp_slot_expected,
     uint64_t& tail,
     uint64_t& cached_head,
     int64_t* dir_meta,
@@ -789,7 +876,11 @@ __device__ __forceinline__ bool submit_expert_dev_to_host(
     }
     uint32_t cslot = 0;
     uint64_t cookie = 0;
-    next_cookie_group(hdr->completion_slots, dir_meta, 1, priority, cslot, cookie);
+    if (!acquire_cookie_group(
+            hdr, ring_cap, comp, comp_slots, is_dev, tail, dir_meta, comp_slot_expected,
+            1, priority, blocking, cslot, cookie)) {
+        return false;
+    }
 
     TransferCommand cmd{};
     cmd.opcode = OPCODE_DEV_TO_HOST;
@@ -813,4 +904,49 @@ __device__ __forceinline__ bool submit_expert_dev_to_host(
     out_n_cmds = 1;
     return true;
 }
+
+inline CanonicalAtomConfig make_validated_canonical_atom_config(
+    int atoms_per_expert,
+    int64_t atom_bytes,
+    int64_t sfb_bytes,
+    const char* label
+) {
+    TORCH_CHECK(
+        atoms_per_expert >= 0 && atoms_per_expert <= MAX_CANONICAL_ATOMS_PER_EXPERT,
+        label, ": atoms_per_expert must be in [0, ", MAX_CANONICAL_ATOMS_PER_EXPERT, "], got ", atoms_per_expert);
+    if (atoms_per_expert > 0) {
+        TORCH_CHECK(
+            atom_bytes > 0 && (atom_bytes % 4096) == 0 && atom_bytes <= static_cast<int64_t>(UINT32_MAX),
+            label, ": atom_bytes must be a positive 4 KiB-aligned u32, got ", atom_bytes);
+        TORCH_CHECK(
+            sfb_bytes > 0 && (sfb_bytes % 4096) == 0 && sfb_bytes <= static_cast<int64_t>(UINT32_MAX),
+            label, ": sfb_bytes must be a positive 4 KiB-aligned u32, got ", sfb_bytes);
+    }
+    return CanonicalAtomConfig{
+        atoms_per_expert,
+        static_cast<uint32_t>(atom_bytes),
+        static_cast<uint32_t>(sfb_bytes),
+    };
+}
+
+inline uint64_t* extract_comp_slot_expected_ptr(
+    const c10::optional<torch::Tensor>& comp_slot_expected,
+    const torch::Tensor& dev_comp,
+    const char* label
+) {
+    if (!comp_slot_expected.has_value()) {
+        return nullptr;
+    }
+    TORCH_CHECK(
+        comp_slot_expected->is_cuda()
+            && comp_slot_expected->scalar_type() == torch::kInt64
+            && comp_slot_expected->is_contiguous(),
+        label, ": comp_slot_expected must be a contiguous CUDA int64 tensor");
+    TORCH_CHECK(
+        comp_slot_expected->numel() >= dev_comp.numel(),
+        label, ": comp_slot_expected numel (", comp_slot_expected->numel(),
+        ") must be >= dev_comp numel (", dev_comp.numel(), ")");
+    return reinterpret_cast<uint64_t*>(comp_slot_expected->data_ptr<int64_t>());
+}
+
 }  // namespace tiered_moe

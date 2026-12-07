@@ -31,6 +31,7 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
     uint8_t* inflight_n_cmds,
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
     const int32_t* cold_experts,
     int32_t* wave_slots,
     int32_t* wave_comp,
@@ -55,6 +56,9 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
     uint64_t start_tail = hdr->cmd_tail;
     uint64_t tail = start_tail;
     uint64_t cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
+    uint32_t wave_slots_used = 0;
+    int wave_drain_start = 0;
+    const uint32_t half_comp = comp_slots >> 1;
 
     for (int i = 0; i < w_cnt; ++i) {
         const int e = cold_experts[w_start + i];
@@ -87,16 +91,47 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
         uint8_t n_cmds = 1;
         int32_t rslot = ram_slot[idx];
         bool submitted = false;
-        if (rslot >= 0) {
-            submitted = submit_expert_host_to_dev(
-                hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
-                idx, rslot, dst_slot, slab_bytes, PRIO_DEMAND, epoch, true,
-                ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
-        } else {
-            submitted = submit_expert_disk_to_dev(
-                hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
-                idx, dst_slot, -1, slab_bytes, PRIO_DEMAND, epoch, true,
-                vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
+        bool drain_ok = true;
+        if (comp_slot_expected == nullptr) {
+            const uint32_t need_comp = (rslot >= 0)
+                ? 1u
+                : static_cast<uint32_t>(canonical_disk_cmds(atom_cfg));
+            if (wave_slots_used + need_comp > half_comp) {
+                if (tail > start_tail) {
+                    commit_ring_tail(hdr, ring_cap, tail);
+                    start_tail = tail;
+                }
+                for (int di = wave_drain_start; di < i; ++di) {
+                    int32_t dcs = wave_comp[base_off + di];
+                    if (dcs < 0) continue;
+                    if (!wait_cookie_group(
+                            hdr, comp, comp_slots, static_cast<uint32_t>(dcs),
+                            read_n_cmds(wave_n_cmds, base_off + di), wave_cookies[base_off + di], is_dev)) {
+                        wave_slots[base_off + di] = -1;
+                        drain_ok = false;
+                        break;
+                    }
+                }
+                if (drain_ok) {
+                    wave_slots_used = 0;
+                    wave_drain_start = i;
+                }
+            }
+        }
+        if (drain_ok) {
+            if (rslot >= 0) {
+                submitted = submit_expert_host_to_dev(
+                    hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                    tail, cached_head, dir_meta, atom_cfg,
+                    idx, rslot, dst_slot, slab_bytes, PRIO_DEMAND, epoch, true,
+                    ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
+            } else {
+                submitted = submit_expert_disk_to_dev(
+                    hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                    tail, cached_head, dir_meta, atom_cfg,
+                    idx, dst_slot, -1, slab_bytes, PRIO_DEMAND, epoch, true,
+                    vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
+            }
         }
         if (!submitted) {
             wave_slots[base_off + i] = -1;
@@ -106,6 +141,7 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
             if (wave_n_cmds != nullptr) wave_n_cmds[base_off + i] = 0;
             continue;
         }
+        wave_slots_used += static_cast<uint32_t>(n_cmds);
 
         int32_t old_idx = vram_owner[dst_slot];
         if (old_idx >= 0 && inflight_slot[old_idx] == dst_slot && inflight_is_bypass[old_idx] == 1) {
@@ -174,6 +210,7 @@ __global__ void tiered_moe_prefill_plan_kernel(
     uint8_t* ram_inflight_n_cmds,
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
     const int32_t* expert_tile_base,
     int32_t* slot_map,
     int32_t* active_flag,
@@ -311,6 +348,7 @@ __global__ void tiered_moe_prefill_plan_kernel(
                 vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
                 ram_last_use, ram_slot_comp, ram_slot_cookie,
                 vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_slot_format, vram_slot_needs_unpack,
+                comp_slot_expected,
                 cold_experts, wave_slots, wave_comp, wave_cookies, wave_rslots, wave_n_cmds,
                 layer, E, 0, w0_cnt, 0, wave_cap, step_clock, atom_cfg
             );
@@ -341,6 +379,7 @@ __global__ void tiered_moe_prefill_wave_prepare_kernel(
     uint8_t* inflight_n_cmds,
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
     int32_t* slot_map,
     int32_t* active_flag,
     const int32_t* cold_experts,
@@ -397,6 +436,7 @@ __global__ void tiered_moe_prefill_wave_prepare_kernel(
                     vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
                     ram_last_use, ram_slot_comp, ram_slot_cookie,
                     vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_slot_format, vram_slot_needs_unpack,
+                    comp_slot_expected,
                     cold_experts, wave_slots, wave_comp, wave_cookies, wave_rslots, wave_n_cmds,
                     layer, E, w_next_start, w_next_cnt, nxt_buf, wave_cap, step_clock, atom_cfg
                 );
@@ -408,6 +448,7 @@ __global__ void tiered_moe_prefill_wave_prepare_kernel(
                 vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
                 ram_last_use, ram_slot_comp, ram_slot_cookie,
                 vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_slot_format, vram_slot_needs_unpack,
+                comp_slot_expected,
                 cold_experts, wave_slots, wave_comp, wave_cookies, wave_rslots, wave_n_cmds,
                 layer, E, w_start, w_cnt, 0, wave_cap, step_clock, atom_cfg
             );
@@ -493,6 +534,7 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
     uint8_t* ram_inflight_n_cmds,
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
     const int32_t* route_ids,
     const int32_t* num_valid_ptr,
     int layer, int E, int T_cap, int top_k, int next_tile_start, int next_tile_end,
@@ -594,12 +636,14 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
         bool staged = false;
         if (rslot >= 0) {
             staged = submit_expert_host_to_dev(
-                hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
+                hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                tail, cached_head, dir_meta, atom_cfg,
                 idx, rslot, dst_vram, slab_bytes, PRIO_PREFETCH, epoch, false,
                 ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
         } else {
             staged = submit_expert_disk_to_dev(
-                hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
+                hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                tail, cached_head, dir_meta, atom_cfg,
                 idx, dst_vram, -1, slab_bytes, PRIO_PREFETCH, epoch, false,
                 vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
         }
@@ -663,13 +707,13 @@ void tiered_moe_prefill_plan(
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wave_n_cmds,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_prefill_plan");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_prefill_plan");
     auto stream = c10::cuda::getCurrentCUDAStream();
     tiered_moe_prefill_plan_kernel<<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
@@ -691,6 +735,7 @@ void tiered_moe_prefill_plan(
         ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr,
         vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr,
+        comp_expected_ptr,
         expert_tile_base.data_ptr<int32_t>(),
         slot_map.data_ptr<int32_t>(), active_flag.data_ptr<int32_t>(),
         cold_experts.data_ptr<int32_t>(), cold_count.data_ptr<int32_t>(),
@@ -718,13 +763,13 @@ void tiered_moe_prefill_wave_prepare(
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
     c10::optional<torch::Tensor> wave_n_cmds,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_prefill_wave_prepare");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_prefill_wave_prepare");
     auto stream = c10::cuda::getCurrentCUDAStream();
     tiered_moe_prefill_wave_prepare_kernel<<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
@@ -742,6 +787,7 @@ void tiered_moe_prefill_wave_prepare(
         inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr,
         vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr,
+        comp_expected_ptr,
         slot_map.data_ptr<int32_t>(), active_flag.data_ptr<int32_t>(),
         cold_experts.data_ptr<int32_t>(), cold_count.data_ptr<int32_t>(),
         wave_slots.data_ptr<int32_t>(), wave_comp.data_ptr<int32_t>(),
@@ -769,13 +815,13 @@ void tiered_moe_prefill_prefetch_tile(
     c10::optional<torch::Tensor> ram_inflight_n_cmds,
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_prefill_prefetch_tile");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_prefill_prefetch_tile");
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
@@ -800,6 +846,7 @@ void tiered_moe_prefill_prefetch_tile(
         ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
         ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr,
         vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr,
+        comp_expected_ptr,
         route_ids.data_ptr<int32_t>(), nv_ptr,
         layer, E, T_cap, top_k, next_tile_start, next_tile_end, atom_cfg);
 }

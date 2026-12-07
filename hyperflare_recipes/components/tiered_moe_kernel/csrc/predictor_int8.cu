@@ -2436,6 +2436,7 @@ __global__ void issue_prefetch_kernel(
     uint8_t* ram_inflight_n_cmds,
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
     const float* __restrict__ logits_in,   // [T, E]
     const int32_t* __restrict__ num_valid_ptr,
     int target_layer, int E, int T_cap, int spec_width,
@@ -2977,12 +2978,14 @@ __global__ void issue_prefetch_kernel(
                     bool staged = false;
                     if (rslot_p >= 0) {
                         staged = submit_expert_host_to_dev(
-                            hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                            hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                            s_tail, s_cached_head, dir_meta, atom_cfg,
                             idx, rslot_p, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
                             ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
                     } else {
                         staged = submit_expert_disk_to_dev(
-                            hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                            hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                            s_tail, s_cached_head, dir_meta, atom_cfg,
                             idx, dst, -1, slab_bytes, PRIO_PREFETCH, epoch, false,
                             vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
                     }
@@ -3022,7 +3025,8 @@ __global__ void issue_prefetch_kernel(
                                 uint64_t d2h_cookie = 0;
                                 uint8_t d2h_n_cmds = 1;
                                 if (submit_expert_dev_to_host(
-                                        hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                                        s_tail, s_cached_head, dir_meta, atom_cfg,
                                         old_idx, vic_vram, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
                                         vram_slot_needs_unpack, ram_slot_format, d2h_cslot, d2h_cookie, d2h_n_cmds)) {
                                     s_slot_scores[vic_vi] = UINT64_MAX;
@@ -3092,7 +3096,8 @@ __global__ void issue_prefetch_kernel(
                         bool staged = false;
                         if (rslot_p >= 0) {
                             staged = submit_expert_host_to_dev(
-                                hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                                hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                                s_tail, s_cached_head, dir_meta, atom_cfg,
                                 idx, rslot_p, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
                                 ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
                         } else {
@@ -3100,7 +3105,8 @@ __global__ void issue_prefetch_kernel(
                                 new_rslot = static_cast<int32_t>(s_rbase + cold_ri);
                             }
                             staged = submit_expert_disk_to_dev(
-                                hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                                hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                                s_tail, s_cached_head, dir_meta, atom_cfg,
                                 idx, dst, new_rslot, slab_bytes, PRIO_PREFETCH, epoch, false,
                                 vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
                         }
@@ -3212,7 +3218,8 @@ __global__ void issue_prefetch_kernel(
                 uint64_t cookie = 0;
                 uint8_t n_cmds = 1;
                 if (!submit_expert_disk_to_host(
-                        hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
                         idx, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
                         ram_slot_format, cslot, cookie, n_cmds)) {
                     s_stop = 1;
@@ -3328,12 +3335,14 @@ __global__ void issue_prefetch_kernel(
                 bool staged = false;
                 if (rslot >= 0) {
                     staged = submit_expert_host_to_dev(
-                        hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
                         idx, rslot, dst, slab_bytes, PRIO_PREFETCH, epoch, false,
                         ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds);
                 } else {
                     staged = submit_expert_disk_to_dev(
-                        hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
                         idx, dst, -1, slab_bytes, PRIO_PREFETCH, epoch, false,
                         vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds);
                 }
@@ -3372,7 +3381,8 @@ __global__ void issue_prefetch_kernel(
                 }
             } else {
                 if (!submit_expert_disk_to_host(
-                        hdr, ring_cap, s_tail, s_cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots_u32, is_dev, comp_slot_expected,
+                        s_tail, s_cached_head, dir_meta, atom_cfg,
                         idx, dst, slab_bytes, PRIO_WARM, epoch, false,
                         ram_slot_format, cslot, cookie, n_cmds)) {
                     s_stop = 1;
@@ -3462,13 +3472,13 @@ void tiered_moe_direct_prefetch(
     c10::optional<torch::Tensor> ram_inflight_n_cmds,
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_direct_prefetch");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_direct_prefetch");
     uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
@@ -3542,7 +3552,7 @@ void tiered_moe_direct_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
-            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             0.0f, 0.0f, 0, 0, 5, atom_cfg);
@@ -3561,7 +3571,7 @@ void tiered_moe_direct_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
-            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_nvme_ptr, nv_ptr,
             tl_nvme, E, tok_grid, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
             0.0f, 0.0f, 0, 0, 7, atom_cfg);
@@ -3604,13 +3614,13 @@ void tiered_moe_predict_shadow_recur_and_issue(
     c10::optional<torch::Tensor> ram_inflight_n_cmds,
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_predict_shadow_recur_and_issue");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_predict_shadow_recur_and_issue");
     uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
@@ -4013,7 +4023,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
-            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_dma_ptr, nv_ptr,
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha_dma), static_cast<float>(cal_beta_dma), use_calibrated,
@@ -4033,7 +4043,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
-            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             lg_nvme_ptr, nv_ptr,
             tl_nvme, E, tok_grid, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha_nvme), static_cast<float>(cal_beta_nvme), use_calibrated,
@@ -4064,13 +4074,13 @@ void tiered_moe_embed_prefetch(
     c10::optional<torch::Tensor> ram_inflight_n_cmds,
     c10::optional<torch::Tensor> ram_slot_format,
     c10::optional<torch::Tensor> vram_slot_needs_unpack,
-    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes
+    int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_embed_prefetch");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_embed_prefetch");
     uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
@@ -4149,7 +4159,7 @@ void tiered_moe_embed_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
-            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             logits_scratch.data_ptr<float>(), nv_ptr,
             target_layer, E, T_cap, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha), static_cast<float>(cal_beta), use_calibrated, top_k_margin, target_layer + 3,
@@ -4169,7 +4179,7 @@ void tiered_moe_embed_prefetch(
             vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
             ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
             ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
-            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr, comp_expected_ptr,
             logits_scratch.data_ptr<float>(), nv_ptr,
             target_layer, E, T_cap, spec_width, m_nvme, 1, is_sigmoid, max_bg_inflight,
             static_cast<float>(cal_alpha), static_cast<float>(cal_beta), use_calibrated, top_k_margin, 7,

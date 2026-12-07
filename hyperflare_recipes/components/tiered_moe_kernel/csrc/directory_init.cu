@@ -40,6 +40,8 @@ __global__ void tiered_moe_init_kernel(
     uint8_t* ram_inflight_n_cmds,
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
+    uint64_t* comp_slot_expected,
+    int64_t comp_slot_expected_len,
     int32_t* status_out,
     int L, int E, int64_t slab_bytes, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
     CanonicalAtomConfig atom_cfg
@@ -61,6 +63,14 @@ __global__ void tiered_moe_init_kernel(
     }
 
     const uint32_t comp_slots = hdr->completion_slots;
+    if (!canonical_atom_config_valid(atom_cfg)) {
+        *status_out = 1;
+        return;
+    }
+    if (comp_slot_expected != nullptr && comp_slot_expected_len < static_cast<int64_t>(comp_slots)) {
+        *status_out = 1;
+        return;
+    }
     const int disk_cmds = static_cast<int>(canonical_disk_cmds(atom_cfg));
     if (L <= 0 || E <= 0 || E > SMEM_CAP || slab_bytes <= 0
         || hdr->ring_capacity < static_cast<uint32_t>(2 * disk_cmds)
@@ -106,6 +116,12 @@ __global__ void tiered_moe_init_kernel(
     }
     const int64_t persist_vram = total_vram - bypass_cap;
 
+    // Advance the 23-bit init generation tag in bits [40..62] of dir_meta[9] (keeping bit 63 clear
+    // so cookies stay positive int64 values and never collide with UINT64_MAX). Stale entries in
+    // comp_slot_expected from an earlier init generation are ignored even if re-init omits that buffer.
+    const uint64_t prev_cookie_gen = (static_cast<uint64_t>(dir_meta[9]) >> 40) & 0x7fffffULL;
+    const uint64_t next_cookie_gen = (prev_cookie_gen == 0x7fffffULL) ? 1ULL : (prev_cookie_gen + 1ULL);
+
     dir_meta[0] = L;
     dir_meta[1] = E;
     dir_meta[2] = slab_bytes;
@@ -115,7 +131,7 @@ __global__ void tiered_moe_init_kernel(
     dir_meta[6] = bypass_cap;
     dir_meta[7] = 1;  // step_clock
     dir_meta[8] = 0;  // bypass_cursor
-    dir_meta[9] = 0;  // next_cookie
+    dir_meta[9] = static_cast<int64_t>(next_cookie_gen << 40);  // next_cookie (hi23=init_gen, lo40=seq)
     dir_meta[10] = 1; // current_epoch
     dir_meta[11] = 0; // comp_cursor
     dir_meta[12] = full_resident ? 1 : 0;
@@ -126,6 +142,9 @@ __global__ void tiered_moe_init_kernel(
     // Reset tables and completion slots so re-initialization starts from clean cookie state.
     for (uint32_t i = 0; i < comp_slots; ++i) {
         comp[i] = 0;
+        if (comp_slot_expected != nullptr) {
+            comp_slot_expected[i] = 0;
+        }
     }
     for (int i = 0; i < L * E; ++i) {
         vram_slot[i] = -1;
@@ -291,7 +310,8 @@ __global__ void tiered_moe_init_kernel(
                 uint64_t cookie = 0;
                 uint8_t n_cmds = 1;
                 if (!submit_expert_disk_to_host(
-                        hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, cached_head, dir_meta, atom_cfg,
                         l * E + e, rs, slab_bytes, PRIO_DEMAND, 1, true,
                         ram_slot_format, cslot, cookie, n_cmds)) {
                     *status_out = 4;
@@ -318,7 +338,8 @@ __global__ void tiered_moe_init_kernel(
                 uint64_t cookie = 0;
                 uint8_t n_cmds = 1;
                 if (!submit_expert_host_to_dev(
-                        hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
+                        hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, cached_head, dir_meta, atom_cfg,
                         l * E + e, rs, vs, slab_bytes, PRIO_DEMAND, 1, true,
                         ram_slot_format, vram_slot_needs_unpack, cslot, cookie, n_cmds)) {
                     *status_out = 2;
@@ -349,7 +370,8 @@ __global__ void tiered_moe_init_kernel(
             uint64_t cookie = 0;
             uint8_t n_cmds = 1;
             if (!submit_expert_disk_to_dev(
-                    hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
+                    hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                    tail, cached_head, dir_meta, atom_cfg,
                     l * E + e, s, -1, slab_bytes, PRIO_DEMAND, 1, true,
                     vram_slot_needs_unpack, ram_slot_format, cslot, cookie, n_cmds)) {
                 *status_out = 2;
@@ -374,7 +396,8 @@ __global__ void tiered_moe_init_kernel(
             uint64_t cookie = 0;
             uint8_t n_cmds = 1;
             if (!submit_expert_disk_to_host(
-                    hdr, ring_cap, tail, cached_head, dir_meta, atom_cfg,
+                    hdr, ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                    tail, cached_head, dir_meta, atom_cfg,
                     l * E + e, s, slab_bytes, PRIO_DEMAND, 1, true,
                     ram_slot_format, cslot, cookie, n_cmds)) {
                 *status_out = 4;
@@ -471,13 +494,14 @@ void tiered_moe_init(
     c10::optional<torch::Tensor> stg_w1,
     c10::optional<torch::Tensor> stg_w2,
     int atoms_per_expert, int64_t atom_bytes, int64_t sfb_bytes,
-    int64_t b_w1, int64_t b_w2, int hidden_size, int i_atom, int n64_repack
+    int64_t b_w1, int64_t b_w2, int hidden_size, int i_atom, int n64_repack,
+    c10::optional<torch::Tensor> comp_slot_expected
 ) {
-    CanonicalAtomConfig atom_cfg{
-        atoms_per_expert,
-        static_cast<uint32_t>(atom_bytes),
-        static_cast<uint32_t>(sfb_bytes),
-    };
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_init");
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_init");
+    int64_t comp_expected_len = comp_slot_expected.has_value() ? comp_slot_expected->numel() : 0;
     auto stream = c10::cuda::getCurrentCUDAStream();
     uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
@@ -491,6 +515,9 @@ void tiered_moe_init(
             device_pool.has_value() && stg_w1.has_value() && stg_w2.has_value() && v_unpk_ptr != nullptr,
             "canonical multi-extent init requires device_pool, stg_w1, stg_w2, and vram_slot_needs_unpack");
         TORCH_CHECK(s_active_max > 0, "canonical init unpack requires positive s_active_max");
+        validate_canonical_unpack_geometry(
+            atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, b_w1, b_w2,
+            "tiered_moe_init");
         // Materialize tiered_moe_init_unpack_w4a8_kernel before tiered_moe_init_kernel launches so
         // CUDA lazy module loading cannot deadlock against the concurrent host DMA worker.
         static uint64_t init_unpack_loaded_mask = 0;
@@ -524,6 +551,7 @@ void tiered_moe_init(
         ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
         ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
         v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+        comp_expected_ptr, comp_expected_len,
         status_out.data_ptr<int32_t>(),
         L, E, slab_bytes, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
         atom_cfg);

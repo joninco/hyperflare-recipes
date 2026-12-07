@@ -292,8 +292,13 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
-        if self.lcm_shards is not None and (type(self.lcm_shards) is not int or self.lcm_shards <= 0):
-            raise ValueError("lcm_shards must be a positive integer")
+        if self.lcm_shards is not None:
+            if type(self.lcm_shards) is not int or self.lcm_shards <= 0:
+                raise ValueError("lcm_shards must be a positive integer")
+            from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+
+            if isinstance(self.devices, tuple) and len(self.devices) > 0:
+                EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
         worlds = (1,) if self.sm103 is not None else ((1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled else (3, 4, 6))
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
@@ -1397,10 +1402,12 @@ def _capture_w4a8_resident_repack(
     # weights stay untouched and stream capture never triggers lazy module loading.
     transient_ctx = contextlib.nullcontext() if core_storage is None else core_storage.transient()
     with torch.cuda.device(device), transient_ctx:
-        warm_needed = torch.zeros((1,), dtype=torch.int32, device=device)
-        warm_ready = torch.zeros((1,), dtype=torch.int32, device=device)
-        warm_status = torch.zeros((1,), dtype=torch.int32, device=device)
+        caller_stream = torch.cuda.current_stream(device)
+        stream.wait_stream(caller_stream)
         with torch.cuda.stream(stream):
+            warm_needed = torch.zeros((1,), dtype=torch.int32, device=device)
+            warm_ready = torch.zeros((1,), dtype=torch.int32, device=device)
+            warm_status = torch.zeros((1,), dtype=torch.int32, device=device)
             first_w13, first_w2, _, first_n64 = layer_specs[0]
             mod.tiered_moe_repack_w4a8_resident(
                 first_w13,
@@ -1465,6 +1472,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         raise ValueError("DeepSeek preparation requires core storage")
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
+    lcm_shards = config.lcm_shards
+    if lcm_shards is None:
+        lcm_shards = core_snapshot.current_lcm_shards()
+    if lcm_shards is not None:
+        from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+
+        EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
@@ -1479,9 +1493,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and max(config.prefill_capacities, default=0) >= 512
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
-    lcm_shards = config.lcm_shards
-    if lcm_shards is None:
-        lcm_shards = core_snapshot.current_lcm_shards()
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(
