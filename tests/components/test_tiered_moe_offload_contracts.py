@@ -1112,6 +1112,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         geometry: object = None
         draft_checkpoint: object = None
         sm103: object = None
+        lcm_shards: object = None
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None):
         assert mode == "learned"

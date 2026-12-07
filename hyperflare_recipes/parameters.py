@@ -672,7 +672,9 @@ class TieredMoeOffloadParameters(ParameterGroup):
         from dataclasses import replace
         import hashlib
         from pathlib import Path
+        from ignition.parameters import UnifiedExportVariant
 
+        lcm_shards = getattr(context, "lcm_shards", None)
         if self.extents_dir is not None:
             extents_dir = self.extents_dir
         elif staging_dir is not None:
@@ -686,9 +688,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
                 ).hexdigest()[:16]
                 parts.append(key)
-            if context.world_size is not None:
+            if lcm_shards is not None:
+                parts.append(f"lcm{lcm_shards}")
+            elif context.world_size is not None:
                 parts.append(f"tp{context.world_size}")
             extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+        optional_resident = lcm_shards is not None
         resident = replace(
             self,
             enabled=False,
@@ -704,27 +709,29 @@ class TieredMoeOffloadParameters(ParameterGroup):
             extents_dir=extents_dir,
         )
         return (
-            (
-                "resident",
-                resident,
-                (
+            UnifiedExportVariant(
+                label="resident",
+                group=resident,
+                strip_flags=(
                     "--enable-offload",
                     "--offload-only",
                     "--offload-predictor",
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
                 ),
-                ("--offload-extents-dir", extents_dir),
+                extra_args=("--offload-extents-dir", extents_dir),
+                optional_on_capacity_error=optional_resident,
             ),
-            (
-                "offload",
-                offload,
-                (
+            UnifiedExportVariant(
+                label="offload",
+                group=offload,
+                strip_flags=(
                     "--enable-offload",
                     "--offload-only",
                     "--offload-extents-dir",
                 ),
-                ("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                extra_args=("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                optional_on_capacity_error=False,
             ),
         )
 

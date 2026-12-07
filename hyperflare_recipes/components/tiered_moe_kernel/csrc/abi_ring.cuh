@@ -168,7 +168,7 @@ __device__ __forceinline__ bool ring_ensure_space(
     while ((tail - cached_head) + need > limit) {
         cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
         if ((tail - cached_head) + need <= limit) break;
-        if ((++spins & 0xffffu) == 0u) {
+        if ((++spins & 0x3ffu) == 0u) {
             if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return false;
         }
 #if __CUDA_ARCH__ >= 700
@@ -415,4 +415,402 @@ __device__ __forceinline__ void next_cookie_slot(
     out_cookie = c;
 }
 
+// ==================== Canonical Multi-Extent Helpers (Unmodified Helios ABI v1) ====================
+
+constexpr uint8_t RAM_FMT_RAW = 0;
+constexpr uint8_t RAM_FMT_CANONICAL = 1;
+
+struct CanonicalAtomConfig {
+    int32_t atoms_per_expert;  // 0 = single-extent slab; >= 1 = C logical atoms + 1 SFB record
+    uint32_t atom_bytes;       // bytes per logical MXFP4 atom (multiple of 4096)
+    uint32_t sfb_bytes;        // 4 KiB-aligned SFB record bytes
+};
+
+__device__ __host__ __forceinline__ uint8_t canonical_disk_cmds(const CanonicalAtomConfig& cfg) {
+    return (cfg.atoms_per_expert > 0)
+        ? static_cast<uint8_t>(cfg.atoms_per_expert + 1)
+        : uint8_t{1};
+}
+
+__device__ __forceinline__ uint8_t read_n_cmds(const uint8_t* arr, int64_t idx) {
+    if (arr == nullptr) return uint8_t{1};
+    uint8_t n = arr[idx];
+    return (n > 0) ? n : uint8_t{1};
+}
+
+// Map element `k` of a completion group starting at `base` strictly within its partition:
+// `[0, half)` for PRIO_DEMAND and `[half, comp_slots)` for background (PRIO_PREFETCH / PRIO_WARM).
+__device__ __forceinline__ uint32_t comp_group_slot(
+    uint32_t comp_slots,
+    uint32_t base,
+    uint32_t k
+) {
+    const uint32_t half = comp_slots >> 1;
+    if (base < half) {
+        return (base + k) % half;
+    }
+    const uint32_t bg_len = comp_slots - half;
+    return half + ((base - half + k) % bg_len);
+}
+
+__device__ __forceinline__ void next_cookie_group(
+    uint32_t comp_slots,
+    int64_t* dir_meta,
+    uint8_t n_cmds,
+    uint32_t priority,
+    uint32_t& out_cslot_base,
+    uint64_t& out_cookie
+) {
+    const uint64_t c = static_cast<uint64_t>(++dir_meta[9]);
+    const uint32_t half = comp_slots >> 1;
+    const uint32_t bg_len = comp_slots - half;
+    const uint32_t count = (n_cmds > 0) ? static_cast<uint32_t>(n_cmds) : 1u;
+    const uint64_t packed = static_cast<uint64_t>(dir_meta[11]);
+    if (priority == PRIO_DEMAND) {
+        uint32_t cur = static_cast<uint32_t>(packed & 0xffffffffULL);
+        if (cur >= half) cur = 0;
+        out_cslot_base = cur;
+        const uint32_t next_cur = (cur + count) % half;
+        dir_meta[11] = static_cast<int64_t>(
+            (packed & 0xffffffff00000000ULL) | static_cast<uint64_t>(next_cur));
+    } else {
+        uint32_t cur = static_cast<uint32_t>(packed >> 32);
+        if (cur >= bg_len) cur = 0;
+        out_cslot_base = half + cur;
+        const uint32_t next_cur = (cur + count) % bg_len;
+        dir_meta[11] = static_cast<int64_t>(
+            (packed & 0x00000000ffffffffULL) | (static_cast<uint64_t>(next_cur) << 32));
+    }
+    out_cookie = c;
+}
+
+// Check that all `n_cmds` contiguous completion slots starting at `base` (within its partition)
+// reached `>= cookie`, handling out-of-order io_uring completions across multi-extent reads.
+__device__ __forceinline__ bool slot_group_done(
+    const uint64_t* comp,
+    uint32_t comp_slots,
+    int32_t base,
+    uint8_t n_cmds,
+    uint64_t cookie,
+    bool is_dev
+) {
+    if (base < 0) return true;
+    const uint32_t count = (n_cmds > 0) ? static_cast<uint32_t>(n_cmds) : 1u;
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t slot = comp_group_slot(comp_slots, static_cast<uint32_t>(base), k);
+        if (ld_comp_u64(comp + slot, is_dev) < cookie) {
+            return false;
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool wait_cookie_group(
+    ControlHeader* hdr,
+    uint64_t* comp,
+    uint32_t comp_slots,
+    uint32_t base,
+    uint8_t n_cmds,
+    uint64_t expected,
+    bool is_dev
+) {
+    const uint32_t count = (n_cmds > 0) ? static_cast<uint32_t>(n_cmds) : 1u;
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t slot = comp_group_slot(comp_slots, base, k);
+        if (!wait_cookie(hdr, comp, slot, expected, is_dev)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Stage 1 (legacy) or C + 1 (canonical) DISK_TO_DEV commands into `dst_vram` (with optional dual-write
+// into `dst_rslot` when `dst_rslot >= 0`, else bounce). All-or-nothing on ring space when `!blocking`.
+__device__ __forceinline__ bool submit_expert_disk_to_dev(
+    ControlHeader* hdr,
+    uint64_t ring_cap,
+    uint64_t& tail,
+    uint64_t& cached_head,
+    int64_t* dir_meta,
+    const CanonicalAtomConfig& cfg,
+    int32_t expert_idx,
+    int32_t dst_vram,
+    int32_t dst_rslot,
+    int64_t slab_bytes,
+    uint32_t priority,
+    uint64_t epoch,
+    bool blocking,
+    uint8_t* vram_slot_needs_unpack,
+    uint8_t* ram_slot_format,
+    uint32_t& out_cslot_base,
+    uint64_t& out_cookie,
+    uint8_t& out_n_cmds
+) {
+    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
+        return false;
+    }
+    const uint8_t n_cmds = canonical_disk_cmds(cfg);
+    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, n_cmds, blocking)) {
+        return false;
+    }
+    const uint32_t comp_slots = hdr->completion_slots;
+    uint32_t cslot_base = 0;
+    uint64_t cookie = 0;
+    next_cookie_group(comp_slots, dir_meta, n_cmds, priority, cslot_base, cookie);
+
+    const uint64_t dev_base = static_cast<uint64_t>(dst_vram) * static_cast<uint64_t>(slab_bytes);
+    const bool dual_ram = (dst_rslot >= 0);
+    const uint64_t host_base = dual_ram
+        ? (static_cast<uint64_t>(dst_rslot) * static_cast<uint64_t>(slab_bytes))
+        : BOUNCE_HOST_OFFSET;
+
+    if (cfg.atoms_per_expert <= 0) {
+        TransferCommand cmd{};
+        cmd.opcode = OPCODE_DISK_TO_DEV;
+        cmd.priority = priority;
+        cmd.extent_id = static_cast<uint32_t>(expert_idx);
+        cmd.completion_slot = cslot_base;
+        cmd.host_offset = host_base;
+        cmd.device_offset = dev_base;
+        cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+        cmd.epoch = epoch;
+        cmd.signal_value = cookie;
+        stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+    } else {
+        const uint32_t C = static_cast<uint32_t>(cfg.atoms_per_expert);
+        const uint32_t ext_base = static_cast<uint32_t>(expert_idx) * (C + 1u);
+        const uint64_t ab = static_cast<uint64_t>(cfg.atom_bytes);
+        for (uint32_t j = 0; j < C; ++j) {
+            TransferCommand cmd{};
+            cmd.opcode = OPCODE_DISK_TO_DEV;
+            cmd.priority = priority;
+            cmd.extent_id = ext_base + j;
+            cmd.completion_slot = comp_group_slot(comp_slots, cslot_base, j);
+            cmd.host_offset = dual_ram ? (host_base + j * ab) : BOUNCE_HOST_OFFSET;
+            cmd.device_offset = dev_base + j * ab;
+            cmd.nbytes = ab;
+            cmd.epoch = epoch;
+            cmd.signal_value = cookie;
+            stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+        }
+        TransferCommand sfb_cmd{};
+        sfb_cmd.opcode = OPCODE_DISK_TO_DEV;
+        sfb_cmd.priority = priority;
+        sfb_cmd.extent_id = ext_base + C;
+        sfb_cmd.completion_slot = comp_group_slot(comp_slots, cslot_base, C);
+        sfb_cmd.host_offset = dual_ram ? (host_base + C * ab) : BOUNCE_HOST_OFFSET;
+        sfb_cmd.device_offset = dev_base + C * ab;
+        sfb_cmd.nbytes = static_cast<uint64_t>(cfg.sfb_bytes);
+        sfb_cmd.epoch = epoch;
+        sfb_cmd.signal_value = cookie;
+        stage_cmd(hdr, ring_cap, tail, cached_head, sfb_cmd, blocking);
+
+        if (vram_slot_needs_unpack != nullptr) {
+            vram_slot_needs_unpack[dst_vram] = 1;
+        }
+        if (dual_ram && ram_slot_format != nullptr) {
+            ram_slot_format[dst_rslot] = RAM_FMT_RAW;
+        }
+    }
+
+    out_cslot_base = cslot_base;
+    out_cookie = cookie;
+    out_n_cmds = n_cmds;
+    return true;
+}
+
+// Stage 1 (legacy) or C + 1 (canonical) DISK_TO_HOST commands into `dst_rslot`.
+__device__ __forceinline__ bool submit_expert_disk_to_host(
+    ControlHeader* hdr,
+    uint64_t ring_cap,
+    uint64_t& tail,
+    uint64_t& cached_head,
+    int64_t* dir_meta,
+    const CanonicalAtomConfig& cfg,
+    int32_t expert_idx,
+    int32_t dst_rslot,
+    int64_t slab_bytes,
+    uint32_t priority,
+    uint64_t epoch,
+    bool blocking,
+    uint8_t* ram_slot_format,
+    uint32_t& out_cslot_base,
+    uint64_t& out_cookie,
+    uint8_t& out_n_cmds
+) {
+    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
+        return false;
+    }
+    const uint8_t n_cmds = canonical_disk_cmds(cfg);
+    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, n_cmds, blocking)) {
+        return false;
+    }
+    const uint32_t comp_slots = hdr->completion_slots;
+    uint32_t cslot_base = 0;
+    uint64_t cookie = 0;
+    next_cookie_group(comp_slots, dir_meta, n_cmds, priority, cslot_base, cookie);
+
+    const uint64_t host_base = static_cast<uint64_t>(dst_rslot) * static_cast<uint64_t>(slab_bytes);
+    if (cfg.atoms_per_expert <= 0) {
+        TransferCommand cmd{};
+        cmd.opcode = OPCODE_DISK_TO_HOST;
+        cmd.priority = priority;
+        cmd.extent_id = static_cast<uint32_t>(expert_idx);
+        cmd.completion_slot = cslot_base;
+        cmd.host_offset = host_base;
+        cmd.device_offset = 0;
+        cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+        cmd.epoch = epoch;
+        cmd.signal_value = cookie;
+        stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+    } else {
+        const uint32_t C = static_cast<uint32_t>(cfg.atoms_per_expert);
+        const uint32_t ext_base = static_cast<uint32_t>(expert_idx) * (C + 1u);
+        const uint64_t ab = static_cast<uint64_t>(cfg.atom_bytes);
+        for (uint32_t j = 0; j < C; ++j) {
+            TransferCommand cmd{};
+            cmd.opcode = OPCODE_DISK_TO_HOST;
+            cmd.priority = priority;
+            cmd.extent_id = ext_base + j;
+            cmd.completion_slot = comp_group_slot(comp_slots, cslot_base, j);
+            cmd.host_offset = host_base + j * ab;
+            cmd.device_offset = 0;
+            cmd.nbytes = ab;
+            cmd.epoch = epoch;
+            cmd.signal_value = cookie;
+            stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+        }
+        TransferCommand sfb_cmd{};
+        sfb_cmd.opcode = OPCODE_DISK_TO_HOST;
+        sfb_cmd.priority = priority;
+        sfb_cmd.extent_id = ext_base + C;
+        sfb_cmd.completion_slot = comp_group_slot(comp_slots, cslot_base, C);
+        sfb_cmd.host_offset = host_base + C * ab;
+        sfb_cmd.device_offset = 0;
+        sfb_cmd.nbytes = static_cast<uint64_t>(cfg.sfb_bytes);
+        sfb_cmd.epoch = epoch;
+        sfb_cmd.signal_value = cookie;
+        stage_cmd(hdr, ring_cap, tail, cached_head, sfb_cmd, blocking);
+
+        if (ram_slot_format != nullptr) {
+            ram_slot_format[dst_rslot] = RAM_FMT_RAW;
+        }
+    }
+
+    out_cslot_base = cslot_base;
+    out_cookie = cookie;
+    out_n_cmds = n_cmds;
+    return true;
+}
+
+// Stage 1 HOST_TO_DEV command of `slab_bytes` from `src_rslot` into `dst_vram`, propagating
+// whether the destination VRAM slot requires W4A8 unpacking from `ram_slot_format[src_rslot]`.
+__device__ __forceinline__ bool submit_expert_host_to_dev(
+    ControlHeader* hdr,
+    uint64_t ring_cap,
+    uint64_t& tail,
+    uint64_t& cached_head,
+    int64_t* dir_meta,
+    const CanonicalAtomConfig& cfg,
+    int32_t expert_idx,
+    int32_t src_rslot,
+    int32_t dst_vram,
+    int64_t slab_bytes,
+    uint32_t priority,
+    uint64_t epoch,
+    bool blocking,
+    const uint8_t* ram_slot_format,
+    uint8_t* vram_slot_needs_unpack,
+    uint32_t& out_cslot_base,
+    uint64_t& out_cookie,
+    uint8_t& out_n_cmds
+) {
+    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
+        return false;
+    }
+    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, 1, blocking)) {
+        return false;
+    }
+    uint32_t cslot = 0;
+    uint64_t cookie = 0;
+    next_cookie_group(hdr->completion_slots, dir_meta, 1, priority, cslot, cookie);
+
+    TransferCommand cmd{};
+    cmd.opcode = OPCODE_HOST_TO_DEV;
+    cmd.priority = priority;
+    cmd.extent_id = static_cast<uint32_t>(expert_idx);
+    cmd.completion_slot = cslot;
+    cmd.host_offset = static_cast<uint64_t>(src_rslot) * static_cast<uint64_t>(slab_bytes);
+    cmd.device_offset = static_cast<uint64_t>(dst_vram) * static_cast<uint64_t>(slab_bytes);
+    cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+    cmd.epoch = epoch;
+    cmd.signal_value = cookie;
+    stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+
+    if (cfg.atoms_per_expert > 0 && vram_slot_needs_unpack != nullptr) {
+        const uint8_t rfmt = (ram_slot_format != nullptr) ? ram_slot_format[src_rslot] : RAM_FMT_RAW;
+        vram_slot_needs_unpack[dst_vram] = (rfmt == RAM_FMT_RAW) ? uint8_t{1} : uint8_t{0};
+    }
+
+    out_cslot_base = cslot;
+    out_cookie = cookie;
+    out_n_cmds = 1;
+    return true;
+}
+
+// Stage 1 DEV_TO_HOST demotion of `slab_bytes` from `vic_vram` into `dst_ram`.
+// Preserves the exact payload format so even an unused speculative prefetch demoted back to RAM
+// is tagged `RAM_FMT_RAW` and unpacked on its next H2D promotion.
+__device__ __forceinline__ bool submit_expert_dev_to_host(
+    ControlHeader* hdr,
+    uint64_t ring_cap,
+    uint64_t& tail,
+    uint64_t& cached_head,
+    int64_t* dir_meta,
+    const CanonicalAtomConfig& cfg,
+    int32_t old_expert_idx,
+    int32_t vic_vram,
+    int32_t dst_ram,
+    int64_t slab_bytes,
+    uint32_t priority,
+    uint64_t epoch,
+    bool blocking,
+    const uint8_t* vram_slot_needs_unpack,
+    uint8_t* ram_slot_format,
+    uint32_t& out_cslot_base,
+    uint64_t& out_cookie,
+    uint8_t& out_n_cmds
+) {
+    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) {
+        return false;
+    }
+    if (!ring_ensure_space(hdr, ring_cap, tail, cached_head, 1, blocking)) {
+        return false;
+    }
+    uint32_t cslot = 0;
+    uint64_t cookie = 0;
+    next_cookie_group(hdr->completion_slots, dir_meta, 1, priority, cslot, cookie);
+
+    TransferCommand cmd{};
+    cmd.opcode = OPCODE_DEV_TO_HOST;
+    cmd.priority = priority;
+    cmd.extent_id = static_cast<uint32_t>(old_expert_idx);
+    cmd.completion_slot = cslot;
+    cmd.host_offset = static_cast<uint64_t>(dst_ram) * static_cast<uint64_t>(slab_bytes);
+    cmd.device_offset = static_cast<uint64_t>(vic_vram) * static_cast<uint64_t>(slab_bytes);
+    cmd.nbytes = static_cast<uint64_t>(slab_bytes);
+    cmd.epoch = epoch;
+    cmd.signal_value = cookie;
+    stage_cmd(hdr, ring_cap, tail, cached_head, cmd, blocking);
+
+    if (cfg.atoms_per_expert > 0 && ram_slot_format != nullptr) {
+        const uint8_t needs = (vram_slot_needs_unpack != nullptr) ? vram_slot_needs_unpack[vic_vram] : uint8_t{0};
+        ram_slot_format[dst_ram] = (needs != 0) ? RAM_FMT_RAW : RAM_FMT_CANONICAL;
+    }
+
+    out_cslot_base = cslot;
+    out_cookie = cookie;
+    out_n_cmds = 1;
+    return true;
+}
 }  // namespace tiered_moe

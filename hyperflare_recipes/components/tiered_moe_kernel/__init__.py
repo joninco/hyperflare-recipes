@@ -54,6 +54,7 @@ def _build(kernel_cache: Path, major: int, minor: int):
         str(csrc_dir / "demand_and_wait.cu"),
         str(csrc_dir / "prefill_planner.cu"),
         str(csrc_dir / "predictor_int8.cu"),
+        str(csrc_dir / "unpack_w4a8.cu"),
         str(csrc_dir / "bindings.cpp"),
     ]
     return load(

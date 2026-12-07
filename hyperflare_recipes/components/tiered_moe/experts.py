@@ -146,6 +146,12 @@ class PreparedTieredRoutedExperts:
         self._b_w2 = runtime.layout.b_w2
         self._b_w1s = runtime.layout.b_w1s
         self._b_w2s = runtime.layout.b_w2s
+        self._atoms_per_expert = int(getattr(runtime.layout, "atoms_per_expert", 0))
+        self._atom_bytes = int(getattr(runtime.layout, "atom_bytes", 0))
+        self._sfb_bytes = int(getattr(runtime.layout, "sfb_aligned_bytes", 0))
+        self._hidden_size = int(runtime.config.hidden_size)
+        self._i_atom = int(getattr(runtime.layout, "i_atom", 0))
+        self._n64_repack = int(bool(getattr(runtime.layout, "n64_repack", False)))
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
@@ -233,6 +239,7 @@ class PreparedTieredRoutedExperts:
 
         base_direct_pool_ok = (
             not a4_prefill
+            and self._atoms_per_expert == 0
             and source.device.type == "cuda"
             and torch.cuda.get_device_capability(source.device)[0] >= 12
             and source.dtype == torch.bfloat16
@@ -502,6 +509,7 @@ class PreparedTieredRoutedExperts:
                         ids, weights, num_valid_tokens,
                         local_ids, local_weights,
                         self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
+                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                     )
                     out = _run_direct_pool()
                 else:
@@ -514,6 +522,8 @@ class PreparedTieredRoutedExperts:
                         local_ids, local_weights,
                         self._layer_handle, E, self.s_active, -1, -1,
                         self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                        self._hidden_size, self._i_atom, self._n64_repack,
                     )
                     out = self.staged(
                         source,
@@ -530,6 +540,7 @@ class PreparedTieredRoutedExperts:
                 ids, weights, num_valid_tokens,
                 local_ids, local_weights,
                 self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
+                self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
             )
 
             # 2. Fork concurrent CUDA-Graph branch so the lookahead predictor (l -> l+k_dma, l+k_nvme)
@@ -547,6 +558,7 @@ class PreparedTieredRoutedExperts:
                     rt.config.max_bg_inflight,
                     self._pred_params_handle, self.top_k,
                     self.stream_handle, rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 )
             else:
                 _op_fork_direct_prefetch(
@@ -557,6 +569,7 @@ class PreparedTieredRoutedExperts:
                     self._tl_dma_handle, self._m_dma, self._tl_nvme_handle, self._m_nvme,
                     self._w_eff, rt.config.router_score_code,
                     rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 )
 
             if use_direct_pool:
@@ -576,6 +589,8 @@ class PreparedTieredRoutedExperts:
                     rt.staging_tensors, self._layer_scales_list,
                     local_ids, rt.feat_scratch,
                     self._layer_handle, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                    self._hidden_size, self._i_atom, self._n64_repack,
                 )
                 # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
                 out = self.staged(
@@ -637,6 +652,10 @@ class PreparedTieredRoutedExperts:
                 E,
                 self._direct_pool_prefill_wave_cap,
                 rt.cache_dir,
+                getattr(rt, "prefill_wave_n_cmds", None),
+                self._atoms_per_expert,
+                self._atom_bytes,
+                self._sfb_bytes,
             )
             # Pass 0: compute all VRAM-resident experts directly from DEVICE_POOL while Cold Wave 0 transfers overlap.
             torch.ops.b12x.nvfp4_prefill_direct_pool_wave(
@@ -684,6 +703,10 @@ class PreparedTieredRoutedExperts:
                     wave_idx,
                     self._direct_pool_prefill_wave_cap,
                     rt.cache_dir,
+                    getattr(rt, "prefill_wave_n_cmds", None),
+                    self._atoms_per_expert,
+                    self._atom_bytes,
+                    self._sfb_bytes,
                 )
                 torch.ops.b12x.nvfp4_prefill_direct_pool_wave(
                     rt.device_pool,
@@ -728,6 +751,8 @@ class PreparedTieredRoutedExperts:
                 local_ids, local_weights,
                 self._layer_handle, E, self.s_active, tile_start, tile_end,
                 self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                self._hidden_size, self._i_atom, self._n64_repack,
             )
             if tile_end < E:
                 _op_prefill_prefetch_tile(
@@ -736,6 +761,7 @@ class PreparedTieredRoutedExperts:
                     ids, num_valid_tokens,
                     self._layer_handle, E, tile_end, min(E, tile_end + self.s_active),
                     rt.cache_dir,
+                    self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 )
             part = self.staged(
                 source,
