@@ -10,7 +10,12 @@ from types import MappingProxyType
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from .config import DSPARK_DIRECTORY, DSPARK_REPOSITORY, PAGE_TOKENS
+from hyperflare_recipes.parameters import NativeDenseActivationsParameters
+
+# Shared with .config; declared here to keep recipe imports free of torch.
+PAGE_TOKENS = 128
+DSPARK_DIRECTORY = "dspark"
+DSPARK_REPOSITORY = "Amazon-FMR/Ergo-dspark"
 
 try:
     from ignition.parameters import (
@@ -31,8 +36,9 @@ if _HAS_PARAMETERS:
 
     @dataclass(frozen=True)
     class ErgoParameters(RecipeParameters):
-        """Preparation parameters for Amazon Ergo checkpoints on SM103."""
+        """Preparation parameters for Amazon-FMR/Ergo checkpoints on SM103."""
 
+        native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
         sm103_split_tier: bool = param(
             True,
             flag="--sm103-split-tier",

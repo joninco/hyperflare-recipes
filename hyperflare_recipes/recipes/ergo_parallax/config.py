@@ -11,9 +11,7 @@ from hyperflare_recipes.components.expert_placement import ExpertPlacement, Pref
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.deepseek41.sm103 import DynamicExpertMoverConfig
 
-PAGE_TOKENS = 128
-DSPARK_DIRECTORY = "dspark"
-DSPARK_REPOSITORY = "Amazon-FMR/Ergo-dspark"
+from .recipe import DSPARK_DIRECTORY, DSPARK_REPOSITORY, PAGE_TOKENS
 
 
 @dataclass(frozen=True)
