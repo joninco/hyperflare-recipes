@@ -661,6 +661,13 @@ class PreparedDecoder:
         att_mxfp8_buffers = att_mxfp8_ba_buffers = None
         mxfp8_pack_cols = mxfp8_ba_pack_cols = 0
         allow_triton_gate = state.mode == "prefill" and not verification
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
+        allow_hc_triton_gate = allow_triton_gate or (
+            _is_sm121(scratch.hidden.device)
+            and g.hc_lowrank == 256
+            and state.tokens >= 128
+        )
         if (
             self.pipelined_prefill
             and shard is not None
@@ -887,7 +894,7 @@ class PreparedDecoder:
                 att_pack_cols = 0
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, hc_scratch.hyperconnection,
                 priming_state=hc_scratch.residual, session=session, name=f"{prefix}.attn_hc",
-                runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
+                runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_hc_triton_gate,
                 emit_mxfp8=(att_pack_mode != "bf16"), mxfp8_pack_bf16_cols=att_pack_cols,
                 emit_bf16_with_mxfp8=(att_pack_mode == "mxfp8_ba"))
             if att_pack_mode != "bf16" and att_pack_mode not in warmed_mxfp8_pack_modes:
@@ -948,7 +955,7 @@ class PreparedDecoder:
             mlp_hc_runtime = tail_runtime if is_single_row_tail else runtime
             mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, mlp_hc_scratch.hyperconnection,
                 priming_state=mlp_hc_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
-                runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate)
+                runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_hc_triton_gate)
             if is_single_row_tail:
                 moe = PreparedQwenMoe(tail_scratch.hyperconnection.block_input, layer_weights.moe,
                     session=session, name=f"{prefix}.moe", scratch=tail_scratch.moe,
@@ -1167,7 +1174,7 @@ class PreparedDecoder:
                 replace(final_hc_scratch.hyperconnection, block_input=final_hc_scratch.hidden),
                 priming_state=final_hc_scratch.residual,
                 session=session, name=f"{name}.final_mixer", runtime=final_mixer_runtime, coordinator=coordinator,
-                allow_triton_gate=allow_triton_gate)
+                allow_triton_gate=allow_hc_triton_gate)
             if self.sample else None
         )
         if self.row_shard_dma:
