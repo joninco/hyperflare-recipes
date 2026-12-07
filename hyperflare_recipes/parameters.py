@@ -151,7 +151,7 @@ class ContextParallelParameters(ParameterGroup):
         world = None if context is None else context.world_size
         return {
             "context_parallel": effective,
-            "context_parallel_size": self.effective_size(world),
+            "context_parallel_size": self.effective_size(world) if effective else 1,
         }
 
 
@@ -182,6 +182,8 @@ class HybridContextParallelParameters(ContextParallelParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if not self.enabled and self.size is not None:
+            raise UsageError("--no-context-parallel cannot accompany --dcp-size")
         if self.size is not None and context.world_size is not None:
             if self.size != context.world_size and (context.world_size, self.size) not in self.hybrid_topologies:
                 raise UsageError(
@@ -191,7 +193,7 @@ class HybridContextParallelParameters(ContextParallelParameters):
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         costs = super().adjust_rank_costs(costs, context)
-        if context.world_size is None:
+        if not self._effective_enabled(context) or context.world_size is None:
             return costs
         credit_spec = dict(self.graph_credits).get((context.world_size, self.size))
         if credit_spec is not None:
@@ -201,6 +203,8 @@ class HybridContextParallelParameters(ContextParallelParameters):
         return costs
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled and self.allow_disable:
+            return ["--no-context-parallel"]
         if self.size is not None and context.world_size is not None and self.size != context.world_size:
             return ["--dcp-size", str(self.size)]
         return []

@@ -17,6 +17,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
+    HybridContextParallelParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
 )
@@ -48,6 +49,12 @@ class Glm53FullParameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    context_parallel: HybridContextParallelParameters = HybridContextParallelParameters(
+        allow_disable=True,
+        supported_sizes=(4, 8),
+        hybrid_topologies=((8, 4),),
+        graph_credits=(),
+    )
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4",),
@@ -223,6 +230,10 @@ RECIPE = Recipe(
     b12x_environment=MappingProxyType({
         "B12X_W4A16_A4_PREFILL": "1",
     }),
-    ranks=MappingProxyType({8: RankCosts(_DRAFT_STATE_ROW_BYTES, _PAGE_BYTES + _DRAFT_PAGE_BYTES, _GRAPH_BYTES)}),
-    plain_ranks=MappingProxyType({8: RankCosts(_STATE_ROW_BYTES, _PAGE_BYTES, _GRAPH_BYTES)}),
+    ranks=MappingProxyType({
+        8: RankCosts(_DRAFT_STATE_ROW_BYTES, _PAGE_BYTES + _DRAFT_PAGE_BYTES, _GRAPH_BYTES, page_tokens=256 * 8),
+    }),
+    plain_ranks=MappingProxyType({
+        8: RankCosts(_STATE_ROW_BYTES, _PAGE_BYTES, _GRAPH_BYTES, page_tokens=256 * 8),
+    }),
 )

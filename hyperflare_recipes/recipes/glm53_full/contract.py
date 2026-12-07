@@ -46,7 +46,7 @@ def checkpoint_encoding(field: str, dtype: object, dims: tuple[int, ...]) -> c.C
     return c.default_field_encoding(field, dtype, dims)
 
 
-def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None):
+def prepare(signatures, buffers, pool, *, vocabulary, page_tokens=PAGE_TOKENS, draft_lag=None):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
@@ -61,7 +61,7 @@ def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None):
     ]
     return c.model_contract(
         vocabulary=vocabulary,
-        page_tokens=PAGE_TOKENS,
+        page_tokens=page_tokens,
         page_tables=[
             dict(buffer="page_tables", page_offset=0),
             *([dict(buffer="draft_page_tables", page_offset=1)] if "draft_page_tables" in buffers else []),

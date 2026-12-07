@@ -41,8 +41,31 @@ def config(manifest):
 def test_default_preparation_backs_one_chunk_and_two_pages_per_request():
     config = PreparationConfig()
     assert len(config.devices) == WORLD
-    assert config.preparation_pages == 4096 // 256 + 2 * 8
-    narrow = PreparationConfig(parameters=Glm53FullParameters(max_concurrency=3, prefill_chunk=512))
+    assert config.page_tokens == 2048
+    assert config.preparation_pages == 4096 // 2048 + 2 * 8
+    dcp4 = PreparationConfig(
+        parameters=replace(
+            config.parameters,
+            context_parallel=replace(config.parameters.context_parallel, size=4),
+        )
+    )
+    assert dcp4.page_tokens == 1024
+    assert dcp4.preparation_pages == 4096 // 1024 + 2 * 8
+    no_dcp = PreparationConfig(
+        parameters=replace(
+            config.parameters,
+            context_parallel=replace(config.parameters.context_parallel, enabled=False),
+        )
+    )
+    assert no_dcp.page_tokens == 256
+    assert no_dcp.preparation_pages == 4096 // 256 + 2 * 8
+    narrow = PreparationConfig(
+        parameters=Glm53FullParameters(
+            max_concurrency=3,
+            prefill_chunk=512,
+            context_parallel=replace(Glm53FullParameters().context_parallel, enabled=False),
+        )
+    )
     assert narrow.preparation_pages == 2 + 2 * 4
     assert config.tuning_state_rows == 9
     assert PreparationConfig(parameters=Glm53FullParameters(max_concurrency=1)).tuning_state_rows == 3

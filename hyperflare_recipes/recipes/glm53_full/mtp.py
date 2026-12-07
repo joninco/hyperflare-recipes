@@ -39,21 +39,16 @@ from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.rotary import PreparedRotaryAngles
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
-from .attention import PAGE_TOKENS, AttentionMetadata, ExampleBuffers, Selection, rotary_frequencies
+from .attention import AttentionMetadata, ExampleBuffers, Selection, rotary_frequencies
+from .dcp import ContextShards
 from .decoder import HIDDEN, VOCABULARY, PreparedLayer
 from .indexer import index_tables
 
 
-def draft_placement(positions, requests, page_table, *, with_index_tables=False):
-    """Records of draft rows: each live row's slot follows from its request's pages and its draft position."""
-    live = positions >= 0
-    position = positions.clamp(min=0)
-    pages = page_table[requests, position // PAGE_TOKENS].long()
-    live = live & (pages >= 0)
-    slots = torch.where(live, pages * PAGE_TOKENS + position % PAGE_TOKENS, -1)
-    visible = (positions + 1).clamp(min=0).to(torch.int32)
-    tables = index_tables(page_table, requests) if with_index_tables else None
-    return AttentionMetadata(positions, slots, requests, page_table, tables, visible)
+def draft_placement(positions, requests, page_table, *, with_index_tables=False, shards=ContextShards()):
+    """Locate owned draft positions in each request's shifted page table."""
+    tables = index_tables(page_table, requests, shards=shards) if with_index_tables else None
+    return AttentionMetadata.for_positions(positions, requests, page_table, shards=shards, index_tables=tables)
 
 
 class PreparedDraftLayer:
@@ -78,10 +73,12 @@ class PreparedDraftLayer:
         name,
         workspace,
         buffers: ExampleBuffers,
+        context=None,
     ):
         config, draft = weights.config, weights.draft
         rows, device = positions.shape[0], positions.device
         self.draft, self.eps, self.cache_only = draft, config.norm_eps, cache_only
+        self.shards = ContextShards() if context is None else context.shards
         example = AttentionMetadata(positions, buffers("slots", rows, dtype=torch.int64), requests, page_table)
         self.angles = PreparedRotaryAngles(positions, rotary_frequencies(config.rope_theta, device))
         self.projection = UnquantizedProjection(
@@ -108,6 +105,8 @@ class PreparedDraftLayer:
             workspace=workspace,
             buffers=buffers,
             cache_only=cache_only,
+            fuse_reductions=False,
+            context=context,
         )
         self.projection.functional(session=session)
         self.angles.functional()
@@ -116,7 +115,7 @@ class PreparedDraftLayer:
     def __call__(self, embedded, previous, positions, requests, page_table, selection=None):
         """Store draft records and, for proposal rows, return hidden states and the attended records."""
         need_tables = not self.cache_only and selection is None and self.layer.selects
-        placement = draft_placement(positions, requests, page_table, with_index_tables=need_tables)
+        placement = draft_placement(positions, requests, page_table, with_index_tables=need_tables, shards=self.shards)
         embedded = embedded.masked_fill((positions == 0)[:, None], 0)
         joined = torch.empty((embedded.shape[0], 2 * HIDDEN), dtype=torch.bfloat16, device=embedded.device)
         rms_norm(embedded, self.draft.embedding_norm, joined[:, :HIDDEN], self.eps, round_before_weight=True)
@@ -148,6 +147,7 @@ class PreparedContext:
         *,
         inputs=None,
         draft_page_tables=None,
+        context=None,
         runtime,
         coordinator,
         session,
@@ -169,6 +169,7 @@ class PreparedContext:
             metadata.requests,
             metadata.page_table,
             cache_only=True,
+            context=context,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
@@ -216,6 +217,7 @@ class PreparedProposals:
         depth,
         *,
         draft_page_tables=None,
+        context=None,
         runtime,
         vocabulary_runtime,
         coordinator,
@@ -252,6 +254,7 @@ class PreparedProposals:
             metadata.requests,
             metadata.page_table,
             cache_only=False,
+            context=context,
             runtime=runtime,
             coordinator=coordinator,
             session=session,

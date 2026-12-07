@@ -252,8 +252,8 @@ def capture_rank(rank, rendezvous, snapshot, fixtures, destination):
             attention._store = capture_latent
             store_index = layer.indexer.store
 
-            def capture_index(source, metadata, angles):
-                store_index(source, metadata, angles)
+            def capture_index(source, metadata, angles, *, slabs=None):
+                store_index(source, metadata, angles, slabs=slabs)
                 reference = reference_index_key(source, layer.indexer.weights)
                 observed["index_key_rotation_input"] = reference.cpu().clone()
                 rotate(reference, angles)

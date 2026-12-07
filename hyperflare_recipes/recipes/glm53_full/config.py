@@ -11,6 +11,13 @@ from pathlib import Path
 from hyperflare_recipes.components.parallel import TensorParallelShard
 
 ARCHITECTURE = "GlmMoeDsaForCausalLM"
+# b12x sparse MLA and the DSA indexer address 64-record kernel pages, and one KV page holds four.
+KERNEL_PAGE_RECORDS = 64
+PAGE_RECORDS = 4 * KERNEL_PAGE_RECORDS
+LATENT_RANK = 512
+ROTARY_DIM = 64
+LATENT_RECORD_BYTES = LATENT_RANK + 4 * (LATENT_RANK // 128) + 2 * ROTARY_DIM
+INDEX_RECORD_BYTES = 128 + 4
 
 # Prepared kernels and the cache record layout bind these values. A checkpoint that
 # declares anything else is a different model, not a configuration of this recipe.

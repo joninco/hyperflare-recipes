@@ -69,9 +69,13 @@ identical rank selection; logged under `context_compositions`).
 Prepares text-only 744B `GlmMoeDsaForCausalLM` checkpoints (78 target decoder
 layers, one multi-token prediction draft layer, 256 routed NVFP4 experts per
 sparse layer, and 21 sparse-attention indexer layers) at single-host TP8 on
-SM120 or SM121 GPUs. Logical context is 1,048,576 tokens with 256-token pages,
-4,096-token default prefill chunks, and rectangular MTP speculation (5 drafts
-default, max 7, `draft_lag=1`, 128-row cap).
+SM120 or SM121 GPUs. Logical context is 1,048,576 tokens with 4,096-token
+default prefill chunks and rectangular MTP speculation (5 drafts default, max 7,
+`draft_lag=1`, 128-row cap). Decode context parallelism is enabled by default
+across all eight ranks (`2,048` global tokens per page, 256 local records per
+rank); `--dcp-size 4` configures two four-rank context groups (`1,024` global
+tokens per page), and `--no-context-parallel` disables context sharding (`256`
+global tokens per page).
 
 ## Checkpoints and precision
 
@@ -85,25 +89,41 @@ default, max 7, `draft_lag=1`, 128-row cap).
   decode graphs reduce through the PCIe all-reduce channel, using eight-row
   sliced fused all-reduce/RMSNorm in decode and verification.
 - **Recipe-specific flags (`Glm53FullParameters`):**
+  - `--dcp-size 4|8` (default `8`) and `--no-context-parallel`: configure
+    decode context parallelism (`2,048` / `1,024` / `256` global tokens per page;
+    combining `--no-context-parallel` with `--dcp-size` is rejected).
   - `--expert-scale-compression csf|native` (default `csf`).
   - `--draft-head-quantization nvfp4` and `--draft-experts-quantization nvfp4`:
     optional load-time NVFP4 quantization for draft proposals while leaving
     target verification in BF16.
 - **Qualification:** Qualified on single-host 8× RTX PRO 6000 Blackwell Max-Q
-  (SM120, all eight GPUs at PCIe Gen5 x16) for `glm-5.3` at TP8 without decode
-  context parallelism. `ModelWeights.load` with `--expert-scale-compression csf`
-  versus `native` allocates `60.222 GB` (`56.086 GiB`) vs `62.805 GB`
-  (`58.492 GiB`) per rank on `GLM-5.3-NVFP4-CSF` (`-2.583 GB`/rank, `-20.661 GB`
-  total) and `60.249 GB` vs `62.773 GB` per rank on `GLM-5.3-NVFP4`
-  (`-2.525 GB`/rank, `-20.196 GB` total). An exported `glm-5.3` core served via
-  `flare run` loads `448.0 GiB` of weights (`58.21–58.23 GiB` loaded and
-  `36.22–36.24 GiB` cache budget per GPU; `289.2 GiB` KV cache / `699,904`
-  tokens / `2,550` snapshot slots) and measures `5,165–5,272 tok/s` wall
-  (`5,185–5,293 tok/s` GPU) on 12.6k–25.4k token prefill prompts with the
-  4,096-token DMA ring, and speculative decode throughput of `142.7 tok/s` at
-  `c=1` (`14.61 ms/round`, `2.16 tok/round`, `37.3%` accept), `339.5 tok/s` at
-  `c=4` (`84.9 tok/s/req`, `19.26 ms/round`, `7.13 tok/round`, `62.3%` accept),
-  and `451.0 tok/s` at `c=8` (`56.4 tok/s/req`, `24.96 ms/round`,
-  `12.67 tok/round`, `70.0%` accept). Full export and serving of
-  `glm-5.3-nvfp4` and SM121 qualification remain open in
-  [docs/TODO.txt](../TODO.txt).
+  (SM120, all eight GPUs at PCIe Gen5 x16) for `glm-5.3` across default
+  `--dcp-size 8`, `--dcp-size 4`, and `--no-context-parallel` (requiring Helios
+  VMM peer-mapping compaction from `NVIDIA/hyperflare-inference` PR #391):
+  - `ModelWeights.load` with `--expert-scale-compression csf` vs `native`:
+    `60.222 GB` vs `62.805 GB` per rank on `GLM-5.3-NVFP4-CSF` (`-2.583 GB`/rank,
+    `-20.661 GB` total) and `60.249 GB` vs `62.773 GB` per rank on
+    `GLM-5.3-NVFP4` (`-2.525 GB`/rank, `-20.196 GB` total).
+  - Native `flare run` capacity and greedy first-token log-probability parity
+    against the unsharded baseline on 2,722-token and 131,072-token prompts:
+    - `--dcp-size 8`: `448.0 GiB` weights (`59.00–59.03 GiB` loaded /
+      `35.42–35.44 GiB` cache budget per GPU), VMM compaction `1,333,738 ->
+      450,474` handles, `282.7 GiB` KV cache (`2,672` pages, `5,472,256`
+      tokens, `2,492` snapshot slots), `|Δlp| = 0.001989` (2,722 tok) and
+      `0.000019` (131,072 tok, `15/16` greedy match).
+    - `--dcp-size 4`: `448.0 GiB` weights (`58.96–58.98 GiB` loaded /
+      `35.46–35.49 GiB` cache budget per GPU), VMM compaction `800,410 ->
+      405,282` handles, `282.7 GiB` KV cache (`2,672` pages, `2,736,128`
+      tokens, `2,492` snapshot slots), `|Δlp| = 0.000229` (2,722 tok) and
+      `0.000011` (131,072 tok, `11/16` greedy match).
+    - `--no-context-parallel`: `448.0 GiB` weights (`58.21–58.23 GiB` loaded /
+      `36.22–36.24 GiB` cache budget per GPU), `289.2 GiB` KV cache (`2,734`
+      pages, `699,904` tokens, `2,550` snapshot slots), `|Δlp| = 0.002459`
+      (2,722 tok) and `0.000019` (131,072 tok, `16/16` greedy match).
+  - Unsharded throughput: `5,165–5,272 tok/s` wall (`5,185–5,293 tok/s` GPU) on
+    12.6k–25.4k token prefill prompts with the 4,096-token DMA ring, and
+    speculative decode of `142.7 tok/s` at `c=1` (`14.61 ms/round`), `339.5
+    tok/s` at `c=4` (`19.26 ms/round`), and `451.0 tok/s` at `c=8`
+    (`24.96 ms/round`). Throughput benchmarks at `--dcp-size 4` and
+    `--dcp-size 8`, full export/serving of `glm-5.3-nvfp4`, and SM121
+    qualification remain open in [docs/TODO.txt](../TODO.txt).

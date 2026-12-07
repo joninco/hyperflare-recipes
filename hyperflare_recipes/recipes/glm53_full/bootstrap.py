@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+import torch.distributed as dist
 
 from ignition.components.capacity import (
     batch_capacities, prefill_capacities, request_capacity, serving_modes, speculative_shapes,
@@ -35,13 +36,15 @@ from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime,
     create_result_broadcast_runtime,
 )
+from hyperflare_recipes.components.head_exchange import create_head_exchange
 from hyperflare_recipes.components.parallel import TensorParallelShard
 
-from .attention import PAGE_TOKENS, ExampleBuffers
+from .attention import LATENT, PAGE_TOKENS, ROTARY, TOPK, ExampleBuffers
 from .contract import prepare as prepare_contract
+from .dcp import ContextParallel, ContextShards
 from .decoder import PreparedDecoder
 from .frontend import chat_template_asset
-from .pool import ContinuationPool, continuation_layout, page_bytes
+from .pool import ContinuationPool, ImportedCacheMappings, continuation_layout, page_bytes
 from .recipe import RECIPE, Glm53FullParameters
 from .weights import ModelWeights
 
@@ -61,6 +64,19 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
+
+    @property
+    def context_parallel(self) -> bool:
+        return self.parameters.context_parallel.enabled
+
+    @property
+    def context_parallel_size(self) -> int:
+        return self.parameters.context_parallel.effective_size(len(self.devices)) if self.context_parallel else 1
+
+    @property
+    def page_tokens(self) -> int:
+        """Global positions covered by one page with 256 local records per context rank."""
+        return PAGE_TOKENS * self.context_parallel_size
 
     @property
     def native_dense_activations(self) -> bool:
@@ -97,7 +113,7 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def preparation_pages(self):
         """Back one prefill chunk and two boundary pages per request during preparation."""
-        return -(-self.prefill_chunk_size // PAGE_TOKENS) + 2 * request_capacity(self.max_active)
+        return -(-self.prefill_chunk_size // self.page_tokens) + 2 * request_capacity(self.max_active)
 
     @property
     def tuning_state_rows(self):
@@ -117,8 +133,19 @@ class PreparationConfig(BasePreparationConfig):
         for name in ("context", "prefill_chunk_size", "snapshot_budget_bytes", "headroom_bytes"):
             if type(getattr(self, name)) is not int:
                 raise TypeError(f"GLM 5.3 {name} must be an integer")
-        if not PAGE_TOKENS <= self.context <= 1048576 or self.context % PAGE_TOKENS:
-            raise ValueError(f"GLM 5.3 context must be a multiple of {PAGE_TOKENS} in [{PAGE_TOKENS}, 1048576]")
+        cp = self.parameters.context_parallel
+        if type(cp.enabled) is not bool:
+            raise TypeError("GLM 5.3 context_parallel.enabled must be a boolean")
+        if not cp.enabled and cp.size is not None:
+            raise ValueError("--no-context-parallel cannot accompany --dcp-size")
+        if cp.size is not None and (type(cp.size) is not int or cp.size not in (4, 8)):
+            raise ValueError("GLM 5.3 --dcp-size must be 4 or 8")
+        dcp_size = self.context_parallel_size
+        if type(dcp_size) is not int or dcp_size not in (1, 4, 8):
+            raise ValueError("GLM 5.3 requires one, four, or eight context ranks per group")
+        page_tokens = self.page_tokens
+        if not page_tokens <= self.context <= 1048576 or self.context % page_tokens:
+            raise ValueError(f"GLM 5.3 context must be a multiple of {page_tokens} in [{page_tokens}, 1048576]")
         if not 128 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 128:
             raise ValueError("GLM 5.3 prefill chunk size must be a positive multiple of 128 within the context")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
@@ -135,11 +162,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("fixed verification width must belong to the prepared widths")
 
 
-def tuning_identity(config, headers, world_size, *, a4_prefill=False, draft_head_quantization=None,
-                    draft_experts_quantization=None):
-    """Scope kernel selections to checkpoint geometry, shard headers, rank count, and operator precision."""
+def tuning_identity(config, headers, world_size, *, context_parallel_size=1, a4_prefill=False,
+                    draft_head_quantization=None, draft_experts_quantization=None):
+    """Scope kernel selections to checkpoint geometry, shard headers, parallel group sizes, and operator precision."""
     value = {"config": config.raw, "headers": headers, "world_size": world_size,
              "contract": "glm53-full.graph-inputs.v1"}
+    if context_parallel_size > 1:
+        value["context_parallel_size"] = context_parallel_size
     if a4_prefill:
         value["prefill_expert_activation"] = "a4"
     if draft_head_quantization is not None:
@@ -218,7 +247,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete GLM 5.3 continuation row")
-    slots, blocks = request_capacity(config.max_active), config.context // PAGE_TOKENS
+    slots, blocks = request_capacity(config.max_active), config.context // config.page_tokens
     state_rows = slots + snapshots
     capture_state_rows = min(state_rows + 1, 1 + 2 * slots)
     pages = config.preparation_pages
@@ -251,6 +280,31 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                                               hidden_size=model.hidden, ipc=ipc)
         vocabulary_collective = create_all_gather_runtime(
             group, device, max_rows=round_tokens, columns=weights.head.shape[0] * shard.world_size, ipc=ipc)
+        dcp_size = config.context_parallel_size
+        context = None
+        context_resources = ()
+        if dcp_size > 1:
+            exchange, exchange_ipc = group, ipc
+            if dcp_size < shard.world_size:
+                # Every TP rank creates the contiguous context groups in the same order.
+                for start in range(0, shard.world_size, dcp_size):
+                    ranks = tuple(range(start, start + dcp_size))
+                    subgroup = dist.new_group(ranks=list(ranks), backend=dist.get_backend(group))
+                    coordinator.register_group(ranks, subgroup)
+                    if rank in ranks:
+                        exchange = subgroup
+                exchange_ipc = ipc.for_group(exchange)
+            context = ContextParallel(
+                ContextShards.on(rank % dcp_size, dcp_size, device),
+                heads=create_head_exchange(exchange, device, max_rows=round_tokens,
+                    heads=model.raw["num_attention_heads"] * dcp_size // shard.world_size,
+                    head_dim=LATENT, query_head_dim=LATENT + ROTARY, ipc=exchange_ipc),
+                candidates=create_all_gather_runtime(exchange, device, max_rows=round_tokens,
+                    columns=TOPK * 4 * dcp_size, ipc=exchange_ipc),
+                coordinator=coordinator, peers=pool.share_layer_pages(core_storage, exchange, "latent"),
+                index_peers=pool.share_layer_pages(core_storage, exchange, "indexer"), slab_positions=config.context,
+                local_pages=pool.pages, min_model_pages=pages, storage=core_storage)
+            context_resources = (context.candidates, context.heads, ImportedCacheMappings(ipc, context))
         result_collective = None
         if config.mtp:
             from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
@@ -262,7 +316,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             result_collective = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
 
         identity = tuning_identity(
-            model, headers, shard.world_size, a4_prefill=True, draft_head_quantization=config.draft_head_quantization,
+            model, headers, shard.world_size, context_parallel_size=dcp_size, a4_prefill=True,
+            draft_head_quantization=config.draft_head_quantization,
             draft_experts_quantization=config.draft_experts_quantization)
         session = RecordedPreparationSession(
             device=device, checkpoint=identity, workload_schema="glm53-full", numerical_policy="default",
@@ -281,7 +336,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     examples = ExampleBuffers(device)
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
-    context = speculation = None
+    draft_context = speculation = None
     draft_tables = None
     if config.mtp:
         from hyperflare_recipes.components.speculation import SpeculativeRngState
@@ -290,17 +345,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
         draft_tables = torch.full_like(inputs.page_tables, -1)
         buffers["draft_page_tables"] = draft_tables
-        context = partial(PreparedContext, inputs=inputs, draft_page_tables=draft_tables,
-                          runtime=collective, coordinator=coordinator, buffers=examples)
+        draft_context = partial(PreparedContext, inputs=inputs, draft_page_tables=draft_tables, context=context,
+                                runtime=collective, coordinator=coordinator, buffers=examples)
         # Each target operator requests its example by shape, so every round can use the same operand pool.
         speculation = SimpleNamespace(
             weights=weights, pool=pool, inputs=inputs, draft_tables=draft_tables, requests=requests,
             scratch=SimpleNamespace(rows=lambda tokens, rows: examples), draft_scratch=examples,
-            session=session, workspace=arena, collectives=collectives, result_runtime=result_collective,
+            session=session, workspace=arena, collectives=dict(collectives, context=context),
+            result_runtime=result_collective,
             overlap=config.stream_overlap, completion=completion, frame=frame, sequence=sequence,
             rng=SpeculativeRngState.allocate(device, capacity=slots),
             offset=torch.zeros(slots, dtype=torch.int64, device=device),
-            generation=torch.zeros(slots, dtype=torch.int64, device=device), page_tokens=PAGE_TOKENS)
+            generation=torch.zeros(slots, dtype=torch.int64, device=device), page_tokens=config.page_tokens)
 
     forwards, signatures = {}, {}
     prefill_sizes, batch_sizes = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
@@ -330,13 +386,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     decoder = PreparedDecoder(
                         mode_weights, metadata, pool, mode=mode, runtime=reducing,
                         vocabulary_runtime=vocabulary_collective, coordinator=coordinator, session=session,
-                        name=name, workspace=arena, examples=examples, overlap=config.stream_overlap, a4_prefill=prefill)
+                        name=name, workspace=arena, examples=examples, overlap=config.stream_overlap,
+                        a4_prefill=prefill, context=context)
                     batch = PreparedBatch(
-                        inputs, requests, metadata, mode=mode, shard=shard, pool=pool, page_tokens=PAGE_TOKENS)
+                        inputs, requests, metadata, mode=mode, shard=shard, pool=pool, page_tokens=config.page_tokens)
                     # Validation reduces request flags even when the decoder uses DMA for its full hidden matrices.
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
                         coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                        context_factory=context if enabled else None)
+                        context_factory=draft_context if enabled else None)
                     add(name, forward, mode, rows, capacity if prefill else 1,
                         (*forward_inputs, "draft_page_tables") if enabled else forward_inputs, enabled)
         if speculation is not None:
@@ -356,7 +413,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name, capacity=capacity,
-                        admission_buffers=admission, page_tokens=PAGE_TOKENS, draft_state=enabled,
+                        admission_buffers=admission, page_tokens=config.page_tokens, draft_state=enabled,
                         trailing_pages=pool.draft_pages() if enabled else (),
                         trailing_tables=draft_tables if enabled else None)
                     fields = (row_inputs if mode == "snapshot"
@@ -407,10 +464,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     server_config = dict(
         identity=identity, model_id=snapshot.name, max_sequence_tokens=config.context,
         prefill_chunk_size=config.prefill_chunk_size,
-        pages=pages, state_rows=state_rows, snapshots=snapshots, page_tokens=PAGE_TOKENS,
+        pages=pages, state_rows=state_rows, snapshots=snapshots, page_tokens=config.page_tokens,
         frontend=prepare_frontend(metadata_path, eos_token_ids=generation["eos_token_id"]),
         sampling_defaults=sampling_defaults, assets=assets, model_contract=prepare_contract(
-            signatures, buffers, pool, vocabulary=model.vocabulary, draft_lag=1 if config.mtp else None))
+            signatures, buffers, pool, vocabulary=model.vocabulary, page_tokens=config.page_tokens,
+            draft_lag=1 if config.mtp else None))
     if config.mtp:
         server_config.update(
             speculative_widths=config.speculative_widths, speculative_fixed_width=config.speculative_fixed_width,
@@ -423,7 +481,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         expert_scale_compression=config.expert_scale_compression, mapped_host_bytes=0, offloaded_bytes=0,
         continuation_bytes=pool.backing.nbytes, state_rows=state_rows, preparation_state_rows=backed_rows,
         preparation_state_bytes=backed_rows * layout.row_bytes, pages=pages, page_bytes=page_size,
-        page_tokens=PAGE_TOKENS, kv_bytes=pages * page_size, speculative_shapes=shapes,
+        page_tokens=config.page_tokens, context_parallel_size=dcp_size, kv_bytes=pages * page_size,
+        speculative_shapes=shapes,
         completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
         prefill_capacities=prefill_sizes, free_device_bytes=free, total_device_bytes=total,
         headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder)
@@ -435,6 +494,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         session=session, server_config=server_config, memory_report=memory, export_zero_ranges=completion.zero_ranges(),
         resources=(weights, pool, requests, inputs, admission, commands, forwards, compiled, stream, graph_pool,
                    session, arena, coordinator, collective, prefill_collective, vocabulary_collective,
-                   result_collective, speculation),
-        close_resources=tuple(c for c in (result_collective, vocabulary_collective, prefill_collective, collective)
+                   result_collective, context, speculation),
+        close_resources=context_resources +
+                        tuple(c for c in (result_collective, vocabulary_collective, prefill_collective, collective)
                               if c is not None))

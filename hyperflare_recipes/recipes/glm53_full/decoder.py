@@ -23,7 +23,11 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from hyperflare_recipes.components.weight_prefetch import PreparedWeightPrefetch, join_weight_prefetch
 
 from .attention import (
-    PAGE_TOKENS, QUERY_RANK, AttentionMetadata, ExampleBuffers, PreparedAttention, Selection, rotary_frequencies,
+    QUERY_RANK, AttentionMetadata, ExampleBuffers, PreparedAttention, Selection, rotary_frequencies,
+)
+from .dcp import (
+    ContextShards, PrefillSlabs, validate_key_slab, validate_latent_slab, validate_prefill_marks,
+    validate_prefill_slab_presence,
 )
 from .indexer import INDEX_HEADS, INDEX_WIDTH, PreparedIndexer, index_tables
 from .pool import ContinuationPool
@@ -70,15 +74,15 @@ class SlicedReduction:
         return output if self.normalizes else residual
 
 
-def attention_metadata(metadata: Metadata, *, mode="decode") -> AttentionMetadata:
+def attention_metadata(metadata: Metadata, *, mode="decode", shards=ContextShards()) -> AttentionMetadata:
     """Resolve physical token slots, index pages, and causal lengths once for the packed batch."""
-    positions = metadata.positions
-    position = positions.clamp(min=0)
-    pages = metadata.page_table[metadata.requests, position // PAGE_TOKENS].long()
-    slots = torch.where((positions >= 0) & (pages >= 0), pages * PAGE_TOKENS + position % PAGE_TOKENS, -1)
-    visible = (positions + 1).clamp(min=0).to(torch.int32)
-    tables = index_tables(metadata.page_table, metadata.requests, mode=mode)
-    return AttentionMetadata(positions, slots, metadata.requests, metadata.page_table, tables, visible)
+    if mode == "prefill" and metadata.page_table.shape[0] != 1:
+        raise ValueError("GLM 5.3 prefill indexes the pages of one request")
+    tables = None
+    if mode == "decode" or shards.world == 1:
+        tables = index_tables(metadata.page_table, metadata.requests, mode=mode, shards=shards)
+    return AttentionMetadata.for_positions(metadata.positions, metadata.requests, metadata.page_table,
+                                           shards=shards, index_tables=tables)
 
 
 def _normalize(hidden, weight, eps):
@@ -150,17 +154,29 @@ class PreparedLayer:
     def __init__(self, config, index, weights: LayerWeights, pool: ContinuationPool, metadata: AttentionMetadata,
                  angles: PreparedRotaryAngles, *, rows, heads, mode, runtime, coordinator, session, name, workspace,
                  buffers: ExampleBuffers, cache_only=False, next_norm=None, a4_prefill=False,
-                 fuse_reductions: bool = False):
+                 fuse_reductions: bool = False, context=None):
         self.index, self.selects, self.eps, self.norms = index, config.selects(index), config.norm_eps, weights.norms
         self.following_prefetch = self.output_prefetch = None
         cache, index_cache = pool.latent(index), pool.index(index)
         if self.selects != (index_cache is not None):
             raise ValueError("each GLM 5.3 layer that selects attention records requires its own index pages")
         source = buffers("layer.source", rows, HIDDEN)
+        layer = "draft" if index == config.draft_layer else index
+        context_min = getattr(context, "min_model_pages", None)
+        pool_min = getattr(pool, "min_model_pages", None)
+        if context_min is not None and pool_min is not None and context_min != pool_min:
+            raise ValueError("context and continuation pool minimum model-page requirements must match")
+        min_model_pages = pool_min if context_min is None else context_min
+        context_storage = getattr(context, "storage", None)
+        pool_storage = getattr(pool, "storage", None)
+        if context_storage is not None and pool_storage is not None and context_storage is not pool_storage:
+            raise ValueError("context and continuation pool VMM storage owners must match")
+        storage = pool_storage if context_storage is None else context_storage
         self.attention = PreparedAttention(
             weights.attention, source, metadata, cache, angles, heads=heads, selects=self.selects,
             eps=1e-6, softmax_scale=config.qk_head_dim ** -0.5, mode=mode, session=session,
-            name=f"{name}.attention", workspace=workspace, buffers=buffers, cache_only=cache_only)
+            name=f"{name}.attention", workspace=workspace, buffers=buffers, cache_only=cache_only,
+            context=context, layer=layer, min_model_pages=min_model_pages, storage=storage)
         self.indexer = self.attention_reduce = self.mlp = self.mlp_reduce = None
         self.fused = False
         if self.selects:
@@ -169,7 +185,8 @@ class PreparedLayer:
                 buffers("indexer.key", rows, INDEX_WIDTH),
                 buffers("indexer.head_weights", rows, INDEX_HEADS, dtype=torch.float32), metadata, index_cache, angles,
                 mode=mode, session=session, name=f"{name}.indexer", workspace=workspace,
-                buffers=buffers, cache_only=cache_only)
+                buffers=buffers, cache_only=cache_only, context=context, layer=layer,
+                min_model_pages=min_model_pages, storage=storage)
         if cache_only:
             return
         if isinstance(weights.mlp, MoEWeights):
@@ -224,29 +241,38 @@ class PreparedLayer:
         if self.indexer is not None:
             self.indexer.store(key, metadata, angles)
 
-    def attention_part(self, hidden, metadata, angles, selection, *, reuse_selection=False, normalized_input=None):
+    def attention_part(self, hidden, metadata, angles, selection, *, reuse_selection=False, normalized_input=None,
+                       slabs=None):
         """Compute this head partition's update and return the selection used for attention."""
+        validate_prefill_slab_presence(slabs, self.attention.slab_positions)
+        if slabs is not None:
+            validate_latent_slab(slabs.records, min_positions=self.attention.slab_positions,
+                                 device=self.attention.cache.device)
+            validate_prefill_marks(slabs.marks, slabs.records)
+            if self.indexer is not None and not reuse_selection:
+                validate_key_slab(slabs.keys, min_pages=self.indexer.slab_pages, device=self.indexer.cache.device)
         if normalized_input is None:
             normalized_input = self._normalized(hidden, "input_layernorm")
-        projected = self.attention.project(normalized_input, metadata, angles)
+        slab_args = {} if slabs is None else {"slabs": slabs}
+        projected = self.attention.project(normalized_input, metadata, angles, **slab_args)
         if self.indexer is not None and not reuse_selection:
             selection = self.indexer(projected.query_residual, projected.index_key, projected.index_weights,
-                                     metadata, angles)
+                                     metadata, angles, **slab_args)
         elif selection is None:
             raise ValueError("GLM 5.3 attention requires a selection from an indexing layer or draft step")
-        return self.attention.attend(projected.absorbed, selection, metadata), selection
+        return self.attention.attend(projected.absorbed, selection, metadata, **slab_args), selection
 
     def mlp_part(self, hidden):
         """Compute this intermediate-channel partition's feed-forward update."""
         return self.mlp(self._normalized(hidden, "post_attention_layernorm"))
 
     def forward_with_norm(self, hidden, metadata, angles, selection, *, reuse_selection=False, prefetch_sums=None,
-                          normalized_input=None):
+                          normalized_input=None, slabs=None):
         """Consume the residual and return its update, any fused normalization, and the attended selection."""
         if prefetch_sums is not None and self.output_prefetch is not None:
             self.output_prefetch(hidden, prefetch_sums)
         part, selection = self.attention_part(hidden, metadata, angles, selection, reuse_selection=reuse_selection,
-                                              normalized_input=normalized_input)
+                                              normalized_input=normalized_input, slabs=slabs)
         if self.fused:
             local = self.mlp(self.attention_reduce(part, hidden))
         else:
@@ -260,12 +286,12 @@ class PreparedLayer:
         return torch.add(hidden, self.mlp_reduce(local)), None, selection
 
     def __call__(self, hidden, metadata, angles, selection: Selection | None, *, reuse_selection=False,
-                 prefetch_sums=None, normalized_input=None):
+                 prefetch_sums=None, normalized_input=None, slabs=None):
         """Return the updated residual and selection while preserving the caller's input."""
         residual = hidden.clone() if self.fused else hidden
         residual, _, selection = self.forward_with_norm(
             residual, metadata, angles, selection, reuse_selection=reuse_selection, prefetch_sums=prefetch_sums,
-            normalized_input=normalized_input)
+            normalized_input=normalized_input, slabs=slabs)
         return residual, selection
 
 
@@ -274,10 +300,12 @@ class PreparedDecoder:
 
     def __init__(self, weights: ModelWeights, metadata: Metadata, pool: ContinuationPool, *, mode, runtime,
                  vocabulary_runtime, coordinator, session, name, workspace, examples: ExampleBuffers | None = None,
-                 overlap=False, a4_prefill=False):
+                 overlap=False, a4_prefill=False, context=None):
         config, shard, device = weights.config, weights.shard, weights.embedding.device
         tokens, samples = metadata.token_ids.numel(), metadata.sample_indices.numel()
         self.weights, self.pool, self.eps, self.mode = weights, pool, config.norm_eps, mode
+        self.shards = ContextShards() if context is None else context.shards
+        self.slab_positions = context.slab_positions if context is not None and mode == "prefill" else 0
         self.auxiliary = None
         self.feeds_draft = weights.draft is not None
         buffers = ExampleBuffers(device) if examples is None else examples
@@ -291,7 +319,7 @@ class PreparedDecoder:
             PreparedLayer(config, index, layer, pool, example, self.angles, rows=tokens,
                 heads=config.raw["num_attention_heads"] // shard.world_size, mode=mode, runtime=runtime,
                 coordinator=coordinator, session=session, name=f"{name}.layer{index}", workspace=workspace,
-                buffers=buffers, a4_prefill=a4_prefill, fuse_reductions=True,
+                buffers=buffers, a4_prefill=a4_prefill, fuse_reductions=True, context=context,
                 next_norm=(weights.layers[index + 1].norms["input_layernorm"]
                            if index + 1 < len(weights.layers) else weights.norm))
             for index, layer in enumerate(weights.layers))
@@ -336,7 +364,7 @@ class PreparedDecoder:
         Draft context contains the original token embeddings, all rows' final normalized hidden states,
         and the hidden state each request held before this forward.
         """
-        placement = attention_metadata(metadata, mode=self.mode)
+        placement = attention_metadata(metadata, mode=self.mode, shards=self.shards)
         saved = None
         if self.feeds_draft:
             previous = self.pool.last_hidden
@@ -344,12 +372,13 @@ class PreparedDecoder:
         embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         # Fused reductions own a writable residual. Draft feedback still reads the token embeddings.
         hidden = embedded.clone() if self.feeds_draft and self.layers[0].fused else embedded
-        angles = self.angles(metadata.positions)
+        slabs = PrefillSlabs.allocate(self.slab_positions, hidden.device) if self.slab_positions else None
+        angles = self.angles(placement.positions)
         sums = None if self.stream_handle is None else torch.empty(64, dtype=torch.int64, device=hidden.device)
         normalized_input = selection = None
         for layer in self.layers:
             hidden, normalized_input, selection = layer.forward_with_norm(
-                hidden, placement, angles, selection, prefetch_sums=sums, normalized_input=normalized_input)
+                hidden, placement, angles, selection, prefetch_sums=sums, normalized_input=normalized_input, slabs=slabs)
             if observe is not None:
                 observe(layer.index, hidden.clone() if layer.fused else hidden, selection)
         if sums is not None:
