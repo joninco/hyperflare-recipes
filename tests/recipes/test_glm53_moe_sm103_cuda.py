@@ -33,7 +33,7 @@ def manifest():
     return inspect_indexed_checkpoint(Path(os.environ.get("FLARE_GLM53_SNAPSHOT", default)))
 
 
-def _run(experts, tokens, reference):
+def _run(experts, tokens, reference, *, mask_tail):
     """Route, run, capture and replay a small expert subset against a CPU reference."""
     from b12x.preparation import PreparationSession
 
@@ -45,12 +45,19 @@ def _run(experts, tokens, reference):
     logits = torch.zeros((tokens, count), dtype=torch.bfloat16, device="cuda")
     route = RouterScratch.allocate(tokens, source.device, experts=count, top_k=2)
     output = torch.empty_like(source)
+    valid = torch.tensor([tokens], dtype=torch.int32, device="cuda") if mask_tail else None
     workspace = ScratchArena("cuda:0")
     with torch.inference_mode(), PreparationSession(device=source.device, autotune=True,
                                                     compile_workers=0) as session:
-        routing = PreparedRouter(logits, route, session=session, name=f"glm_sm103_route:{tokens}")
+        routing = PreparedRouter(logits, route, session=session, name=f"glm_sm103_route:{tokens}",
+                                 num_valid_tokens=valid)
         prepared = PreparedRoutedExperts(source, experts, route.ids, route.weights, output,
                                          session=session, name=f"glm_sm103_experts:{tokens}", workspace=workspace)
+        if tokens == 8192:
+            assert prepared.plan.query.integrated_routing
+            assert not prepared.reduces_into_shared
+            with pytest.raises(ValueError, match="multi-tile"):
+                prepared.stage_rows()
         routing.functional(session=session)
         prepared.functional(session=session)
         workspace.finalize()
@@ -59,7 +66,7 @@ def _run(experts, tokens, reference):
         session.freeze()
 
         def forward():
-            selected = routing(logits)
+            selected = routing(logits, num_valid_tokens=valid)
             route.ids.copy_(selected.ids)
             route.weights.copy_(selected.weights)
             output.copy_(prepared(source, selected.ids, selected.weights))
@@ -73,22 +80,32 @@ def _run(experts, tokens, reference):
         cpu_source = (torch.randn((tokens, hidden), generator=generator) * 2).to(torch.bfloat16)
         source.copy_(cpu_source)
         logits.copy_(torch.randn((tokens, count), generator=generator).to(torch.bfloat16))
+        if valid is not None:
+            valid.fill_(tokens - 1)
         graph.replay()
         torch.cuda.synchronize()
-        ids, probabilities = route.ids.cpu(), route.weights.cpu()
+        if valid is not None:
+            assert torch.all(route.ids[-1] == -1)
+            assert torch.count_nonzero(output[-1]) == 0
+        # Sample every part of a long prefill without running a second full expert layer on CPU.
+        check = torch.linspace(0, tokens - 1, min(tokens, 64)).long()
+        cpu_source = cpu_source[check]
+        ids, probabilities = route.ids.cpu()[check], route.weights.cpu()[check]
         expected = torch.zeros_like(cpu_source, dtype=torch.float32)
         for expert in range(count):
             rows, slots = (ids == expert).nonzero(as_tuple=True)
             if rows.numel():
                 expected[rows] += reference(expert, cpu_source[rows]) * probabilities[rows, slots, None]
-        difference = output.float().cpu() - expected.to(torch.bfloat16).float()
+        difference = output.cpu()[check].float() - expected.to(torch.bfloat16).float()
         relative = (difference.norm() / expected.norm().clamp_min(1e-12)).item()
         print(f"tokens {tokens}: relative L2 {relative:.2e}, max |error| {difference.abs().max().item():.2e}")
         assert relative < .008, relative
 
 
-@pytest.mark.parametrize("tokens", [1, 6, 64])
-@pytest.mark.parametrize("activation", ["a4", "a16"])
+@pytest.mark.parametrize(("activation", "tokens"), [
+    *((activation, tokens) for activation in ("a4", "a16") for tokens in (1, 6, 64)),
+    ("a4", 8192),
+])
 def test_clamped_swiglu_experts_match_checkpoint_reference(manifest, tokens, activation):
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.glm53.weights import GlmWeightLoader
@@ -139,4 +156,4 @@ def test_clamped_swiglu_experts_match_checkpoint_reference(manifest, tokens, act
             hidden = hidden.to(torch.bfloat16)
         return project(hidden, down)
 
-    _run(experts, tokens, reference)
+    _run(experts, tokens, reference, mask_tail=activation == "a4" and tokens >= 64)

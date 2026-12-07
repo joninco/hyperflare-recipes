@@ -75,6 +75,33 @@ def test_decode_attention_matches_reference(cache, rows):
     assert _relative(output, _reference(query, cache, selected, counts)) < 6e-3
 
 
+def test_cake_graph_binds_live_decode_operands(cache):
+    from hyperflare_recipes.components.sparse_mla_sm103 import Sm103SparseMLA
+
+    rows = 8
+    query = torch.zeros((rows, HEADS, 512), dtype=torch.bfloat16, device="cuda")
+    selected = torch.zeros((rows, WIDTH), dtype=torch.int32, device="cuda")
+    counts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    attention = _prepared(lambda session: Sm103SparseMLA(query, cache, selected, None, counts, torch.zeros_like(query),
+        caps=types.SimpleNamespace(softmax_scale=SCALE), session=session, name="decode", workspace=None
+    ).functional(session=session))
+    live_query = torch.randn_like(query)
+    live_indices = torch.randint(0, PAGES * 256, selected.shape, dtype=torch.int32, device="cuda")
+    live_counts = torch.randint(0, WIDTH, (rows,), dtype=torch.int32, device="cuda")
+    live_counts[0] = 0
+    graph = torch.cuda.CUDAGraph()
+    attention(live_query, live_indices, None, live_counts)
+    with torch.cuda.graph(graph):
+        actual = attention(live_query, live_indices, None, live_counts)
+    for shift in (3, 7):
+        live_indices.add_(shift).remainder_(PAGES * 256)
+        live_query.neg_()
+        actual.fill_(float("nan"))
+        graph.replay()
+        assert torch.count_nonzero(actual[0]) == 0
+        assert _relative(actual, _reference(live_query, cache, live_indices, live_counts)) < 6e-3
+
+
 def test_prefill_slab_attention_matches_physical_selection(cache):
     from b12x.attention import sparse_mla
 
@@ -109,6 +136,70 @@ def test_prefill_slab_attention_matches_physical_selection(cache):
     attention()
     torch.cuda.synchronize()
     assert _relative(output, _reference(query, cache, physical, physical_counts)) < 6e-3
+
+
+def test_prefill_graph_rebinds_logical_indices_and_page_table(cache):
+    from hyperflare_recipes.components.sparse_mla_sm103 import Sm103PrefillSparseMLA
+
+    rows, pages = 9, 8
+    query = torch.zeros((rows, HEADS, 512), device="cuda", dtype=torch.bfloat16)
+    indices = torch.full((rows, 257), -1, device="cuda", dtype=torch.int32)
+    counts = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    table = torch.zeros(pages, device="cuda", dtype=torch.int32)
+    end = torch.tensor([pages * 256], device="cuda", dtype=torch.int64)
+    attention = _prepared(lambda session: Sm103PrefillSparseMLA(query, cache, indices, counts, table, end,
+        torch.empty_like(query), caps=types.SimpleNamespace(softmax_scale=SCALE), session=session, name="prefill",
+        workspace=None).functional(session=session))
+    live_query = torch.randn_like(query)
+    live_indices = torch.empty((rows, 258), device="cuda", dtype=torch.int32)[:, 1:]
+    live_table = torch.randperm(PAGES, device="cuda").int()[:pages]
+    live_indices.random_(0, pages * 256)
+    counts.copy_(torch.arange(rows, device="cuda", dtype=torch.int32) * 32)
+    attention(live_query, live_indices, counts, live_table, end)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = attention(live_query, live_indices, counts, live_table, end)
+    for shift in (5, 17):
+        live_table.copy_(live_table.roll(1))
+        live_indices.add_(shift).remainder_(pages * 256)
+        live_query.neg_()
+        graph.replay()
+        physical = live_table[live_indices.long() // 256] * 256 + live_indices % 256
+        assert torch.count_nonzero(output[0]) == 0
+        assert _relative(output, _reference(live_query, cache, physical, counts)) < 6e-3
+
+
+def test_indexer_shares_persistent_status_across_transient_scopes(cache):
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.components.indexer_sm103 import Sm103SparseIndexer
+
+    device = cache.device
+    query = torch.zeros((1, 32, 128), device=device, dtype=torch.float8_e4m3fn)
+    weights = torch.ones((1, 32), device=device)
+    pages = torch.arange(4, device=device, dtype=torch.int32).view(1, 4)
+    keys = torch.zeros((4, 64 * 132), device=device, dtype=torch.uint8)
+    lengths = torch.ones(1, device=device, dtype=torch.int32)
+    output = torch.empty((1, 512), device=device, dtype=torch.int32)
+    arena = ScratchArena(device)
+    with CoreStorage(device=device.index, device_window=(8 << 40, 2 << 40)) as storage:
+        for iteration in range(2):
+            with storage.transient(allow_pinned=True):
+                selector = Sm103SparseIndexer(query, weights, keys, pages, lengths, None, output,
+                                              caps=None, session=None, name="select", workspace=arena)
+                status = selector.topk_workspace
+                if iteration == 0:
+                    pointer = status.data_ptr()
+                    assert any(region.address <= pointer and pointer + status.nbytes <= region.address + region.nbytes
+                               for region in storage.persistent_regions)
+                    assert status.count_nonzero().item() == 0
+                else:
+                    assert status.data_ptr() == pointer
+                selector()
+                assert (output == 0).sum().item() == 1
+                assert (output == -1).sum().item() == output.numel() - 1
+                del selector
+        del status, arena
 
 
 def test_index_selection_matches_exact_top_k(cache):

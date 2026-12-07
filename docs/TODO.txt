@@ -279,6 +279,10 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See core-design.md.
 
+[ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
+    export at 8192-token prefill and 64 active requests. Verify the signed packed
+    core with text and vision, ordinary decoding and five MTP draft tokens.
+
 [ ] Qualify glm-5.3-flash-nvfp4 at TP1 and TP2 and on SM103 and SM121; only TP4 on
     SM120 has been qualified. Run the CUDA-gated tests (FLARE_RUN_CUDA_TESTS=1) in
     tests/recipes/test_glm53_weights.py, test_glm53_mla_cuda.py,

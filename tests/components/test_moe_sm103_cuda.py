@@ -296,6 +296,8 @@ def test_routed_nvfp4_quantization_matches_flashinfer(hidden):
     source = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
     source[0].zero_()
     ids = torch.randint(count, (tokens, top_k), device="cuda", dtype=torch.int32)
+    ids[1, 0] = -1
+    unit = torch.ones(1, device="cuda")
     globals = torch.tensor([.3, 1., 25., 100.], device="cuda")
     values = torch.empty(tokens * top_k, hidden // 2, device="cuda", dtype=torch.uint8)
     scales = torch.empty(tokens * top_k, hidden // 16, device="cuda", dtype=torch.uint8)
@@ -305,7 +307,18 @@ def test_routed_nvfp4_quantization_matches_flashinfer(hidden):
     reference_scales = torch.empty(16 * hidden // 16, device="cuda", dtype=torch.uint8)
     quantize = _fp4_quantizer().fp4_quantize
     for row, expert in enumerate(ids.flatten().tolist()):
-        quantize(source[row // top_k:row // top_k + 1], globals[expert:expert + 1],
+        quantize(source[row // top_k:row // top_k + 1], unit if expert == -1 else globals[expert:expert + 1],
             reference_values, reference_scales, 16, False, False, False, False, True, 0)
         torch.testing.assert_close(values[row], reference_values[0], rtol=0, atol=0)
         torch.testing.assert_close(scales[row], reference_scales[:hidden // 16], rtol=0, atol=0)
+
+
+def test_multi_tile_token_limits_match_trtllm():
+    from hyperflare_recipes.components.moe_sm103 import _multi_tile_token_limit, _trtllm
+
+    assert os.environ.get("CUDA_VISIBLE_DEVICES")
+    if torch.cuda.get_device_capability(0) != (10, 3):
+        pytest.skip("requires SM103")
+    native_limit = _trtllm().trtllm_moe_max_da_multi_tile_tokens
+    for experts in (1, 128, 129, 256, 257, 384, 385, 512):
+        assert _multi_tile_token_limit(experts) == native_limit(experts)

@@ -348,7 +348,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     # that memory to the device once tuning completes, before graph measurement sizes the KV pages.
     transient = contextlib.ExitStack()
     if core_storage is not None:
-        transient.enter_context(core_storage.transient())
+        transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(

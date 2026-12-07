@@ -1331,6 +1331,7 @@ class PreparedSpeculativeStateCommit:
             self.history is None
             and inputs.is_cuda
             and inputs.shape[0] <= 64
+            and inputs.shape[1] == self.verification_width
             and inputs.shape[1] <= 16
             and state.capacity <= 64
             and state.rng_counter.numel() == state.capacity

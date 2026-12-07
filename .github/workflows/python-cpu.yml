@@ -129,6 +129,16 @@ jobs:
             --deselect=tests/cli/test_speculative_graph_budget.py::test_planning_rejects_graph_budget_below_required_endpoints \
             --deselect="tests/cli/test_speculative_graph_budget.py::test_rebuild_metadata_preserves_the_selected_physical_graph_catalog[12]" \
             -q -ra
+      - name: Run SM103 component contract tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/components/test_sm103_decode_components_contracts.py \
+            tests/components/test_cooperative_sm_contract.py \
+            tests/components/test_functional_speculative_sampling.py \
+            tests/components/test_moe_functional.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""

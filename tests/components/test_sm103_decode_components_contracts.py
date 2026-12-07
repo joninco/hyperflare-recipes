@@ -30,6 +30,34 @@ def _resolve_compile_target(target: str):
     return fn
 
 
+@pytest.mark.parametrize("rows", [1, 32, 33, 8192])
+@pytest.mark.parametrize("in_features", [96, 128, 4096])
+def test_dense_bf16_tuning_cache_tracks_cute_dsl_eligibility(rows, in_features):
+    query = sm103_projection.DenseProjectionQuery(rows, in_features, 128, "bfloat16")
+    contract = sm103_projection.DENSE_TUNING
+    assert contract.semantic_version == 2
+    tactics = contract.parameters(query, None)["tactic"]
+    assert ("cute-dsl" in tactics) == (rows <= 32 and in_features % 128 == 0)
+    assert "cublaslt" in tactics
+
+
+def test_proxy_trace_skips_preloaded_sm103_seams(monkeypatch):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components import sm103_inkling2_seams_kernel as seams
+
+    loaded = object()
+    monkeypatch.setattr(seams, "_LOADED_MODULE", loaded)
+    assert seams.loaded_if_ready() is loaded
+
+    def forward(value):
+        assert seams.loaded_if_ready() is None
+        return value + 1
+
+    traced = make_fx(forward)(torch.tensor(0))
+    assert traced(torch.tensor(2)).item() == 3
+
+
 def test_mega_attention_workspace_and_kernel_argument_validation():
     for bad_cap in (0, -1, 77, True, 8.0):
         with pytest.raises(ValueError, match="capacity from 1 through 76"):

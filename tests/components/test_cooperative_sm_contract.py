@@ -3,6 +3,7 @@
 
 """CPU tests for cooperative SM reservation contracts across MoE builders and collectives."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -77,7 +78,9 @@ def test_prepared_routed_experts_inherits_arena_floor_and_fails_closed_on_collec
 
 
 def test_sm103_routed_experts_contract_forwards_reserve_sms_and_enforces_limits(monkeypatch):
-    assert moe_sm103.TRTLLM_CONTRACT.semantic_version == 3
+    assert moe_sm103.TRTLLM_CONTRACT.semantic_version == 5
+    assert "integrated_routing" in moe_sm103.TRTLLM_CONTRACT.query_fields
+    assert "integrated_routing" not in moe_sm103.W4A16_CONTRACT.query_fields
     assert "reserve_sms" not in moe_sm103.TRTLLM_CONTRACT.query_fields
     assert moe_sm103.W4A16_CONTRACT.semantic_version == 4
     assert "reserve_sms" in moe_sm103.W4A16_CONTRACT.query_fields
@@ -140,7 +143,7 @@ def test_sm103_routed_experts_contract_forwards_reserve_sms_and_enforces_limits(
     state.run(source, ids, weights, output, torch.empty(0, dtype=torch.uint8))
     assert launch_calls[-1]["reserve_sms"] == 6
 
-    # TrtllmNvfp4Experts does not split TRTLLM_CONTRACT v3 cache keys on reserve_sms and does not
+    # TrtllmNvfp4Experts does not split TRTLLM_CONTRACT cache keys on reserve_sms and does not
     # register a cooperative SM budget on ScratchArena (its routing cluster and GEMMs are non-cooperative).
     trtllm_experts = moe_sm103.TrtllmNvfp4Experts(
         w13=w13, w13_scale=dummy, w2=w2, w2_scale=dummy,
@@ -150,10 +153,20 @@ def test_sm103_routed_experts_contract_forwards_reserve_sms_and_enforces_limits(
     for bad in (-1, True, False, 1.5):
         with pytest.raises(ValueError, match="non-negative integer"):
             moe_sm103.plan_routed_experts(trtllm_experts, tokens=2, top_k=2, reserve_sms=bad)
+    monkeypatch.setattr(moe_sm103, "_trtllm", lambda: pytest.fail("declaration loaded the native MoE module"))
     plan_zero = moe_sm103.plan_routed_experts(trtllm_experts, tokens=2, top_k=2, reserve_sms=0)
     plan_eight = moe_sm103.plan_routed_experts(trtllm_experts, tokens=2, top_k=2, reserve_sms=8)
-    assert type(plan_zero.query) is moe_sm103.RoutedExpertsQuery
+    assert type(plan_zero.query) is moe_sm103.TrtllmRoutedExpertsQuery
     assert plan_zero.query == plan_eight.query
+    assert not plan_zero.query.integrated_routing
+
+    per_expert = replace(trtllm_experts, input_global_scale=dummy)
+    at_limit = moe_sm103.plan_routed_experts(per_expert, tokens=512, top_k=2)
+    over_limit = moe_sm103.plan_routed_experts(per_expert, tokens=513, top_k=2)
+    assert not at_limit.query.integrated_routing
+    assert over_limit.query.integrated_routing
+    wide = replace(trtllm_experts, w13=w13[:1].expand(513, -1, -1))
+    assert moe_sm103.plan_routed_experts(wide, tokens=1, top_k=2).query.integrated_routing
     trtllm_arena = ScratchArena("cpu")
     trtllm_owner = moe_sm103.Sm103RoutedExperts(
         source, trtllm_experts, ids, weights, output,

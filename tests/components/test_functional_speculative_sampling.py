@@ -3,6 +3,8 @@
 
 """Runtime sampler operands and commit outputs have independent invocation storage."""
 
+import os
+
 import pytest
 import torch
 
@@ -14,8 +16,8 @@ from hyperflare_recipes.components.speculation import (
 from ignition.preparation.triton import PreparedTriton
 
 
-def request_state(batch=2, vocabulary=64):
-    state = DeviceRequestState.allocate("cpu", vocab_size=vocabulary, capacity=batch)
+def request_state(batch=2, vocabulary=64, device="cpu"):
+    state = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=batch)
     for slot in range(batch):
         state.admit(slot, RequestAdmission(generation=slot + 1, seed=9 + slot, max_new_tokens=24,
                     temperature=1., top_k=0, top_p=1., eos_token_ids=()), [1, 2], consumed_tokens=2)
@@ -55,7 +57,7 @@ def test_conditional_scores_consume_runtime_candidates_after_template_release(re
                for name in ("output", "valid", "maxima", "masses", "totals"))
 
 
-class NoLogprobs:
+class RecordingLogprobs:
     def __init__(self):
         self.inputs = []
 
@@ -66,16 +68,20 @@ class NoLogprobs:
         return self
 
     def __call__(self):
-        pass
+        self.inputs.append(None)
 
     def run(self, logits, *, slots=None, generations=None, live_rows=None):
         self.inputs.append(logits)
 
 
 @pytest.mark.parametrize("scenario", ["accepted", "budget", "eos", "inactive", "duplicate", "invalid"])
-@pytest.mark.parametrize("native", [False, True])
-def test_functional_commit_matches_bound_request_and_completion_state(scenario, native):
-    from tests.components.completion_support import completion_outputs
+@pytest.mark.parametrize(("native", "requested"), [
+    pytest.param(False, False, id="private"),
+    pytest.param(True, False, id="native-without-logprobs"),
+    pytest.param(True, True, id="native-with-logprobs"),
+])
+def test_functional_commit_matches_bound_request_and_completion_state(scenario, native, requested):
+    from ignition.components.completion import CompletionOutputs
 
     states = [request_state(), request_state()]
     slots, generations, live = metadata()
@@ -106,18 +112,19 @@ def test_functional_commit_matches_bound_request_and_completion_state(scenario, 
         rng = SpeculativeRngState.allocate("cpu", capacity=2)
         rng.generation.copy_(state.generation)
         rng.target_offset.copy_(torch.tensor([11, 23]))
-        completion = completion_outputs(torch.zeros((2, 2, 20), dtype=torch.int64)) if native else None
-        if completion is not None:
-            completion.requested.fill_(True)
+        completion = CompletionOutputs.allocate((2, 2, 20), device="cpu") if native else None
         commit = PreparedSpeculativeStateCommit(state, acceptance, inputs, slots, generations, live,
             completion, torch.tensor([0], dtype=torch.int32) if native else None,
-            torch.tensor([13]) if native else None, logprobs=NoLogprobs() if native else None, rng=rng)
+            torch.tensor([13]) if native else None, logprobs=RecordingLogprobs() if native else None, rng=rng)
         commit.prepare()
         commits.append(commit)
         completions.append(completion)
         rngs.append(rng)
-    expected = commits[0]()
     commits[1].functional()
+    if requested:
+        for completion in completions:
+            completion.requested[0] = 1
+    expected = commits[0]()
     logits = torch.zeros((2, 4, 64)) if native else None
     actual = commits[1](logits, acceptance=acceptance, inputs=inputs)
     for name in commits[1]._output_names:
@@ -130,7 +137,8 @@ def test_functional_commit_matches_bound_request_and_completion_state(scenario, 
     if native:
         assert torch.equal(completions[0].records, completions[1].records)
         assert torch.equal(completions[0].speculative_survival, completions[1].speculative_survival)
-        assert commits[1].logprobs.inputs == [logits]
+        assert commits[0].logprobs.inputs == ([None] if requested else [])
+        assert commits[1].logprobs.inputs == ([logits] if requested else [])
     assert commits[1].acceptance is commits[1].inputs is None
     assert all(getattr(commits[1], name) is None for name in commits[1]._temporary_names)
     saved = actual.emitted_ids.clone()
@@ -322,29 +330,31 @@ def test_idle_completion_record_traces_without_host_tensor_constants(tokens, con
 
 
 @pytest.mark.parametrize("functional", [False, True])
-def test_narrowed_commit_reports_declared_verification_width(functional):
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1"))])
+def test_narrowed_commit_reports_declared_verification_width(functional, device):
     from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 
-    state = request_state(batch=2)
-    slots, generations, live = metadata(batch=2)
-    inputs = torch.tensor([[3, 4, 5, 6], [3, 4, 5, 6]])
-    acceptance = SpeculativeAcceptance.allocate(2, 4, "cpu")
+    state = request_state(batch=2, device=device)
+    slots, generations, live = (tensor.to(device) for tensor in metadata(batch=2))
+    inputs = torch.tensor([[3, 4, 5, 6], [3, 4, 5, 6]], device=device)
+    acceptance = SpeculativeAcceptance.allocate(2, 4, device)
     acceptance.token_ids.copy_(inputs + 1)
     acceptance.proposed_count.fill_(3)
     acceptance.accepted_drafts.fill_(2)
     acceptance.offered_drafts.fill_(3)
     acceptance.valid.fill_(True)
     acceptance.survival.fill_(0.5)
-    completion = CompletionOutputs.allocate((2, 2, VECTOR_TOKENS_FIELD + 8), device="cpu")
+    completion = CompletionOutputs.allocate((2, 2, VECTOR_TOKENS_FIELD + 8), device=device)
     commit = PreparedSpeculativeStateCommit(
         state, acceptance, inputs, slots, generations, live,
-        completion, torch.tensor([0], dtype=torch.int32), torch.tensor([13]),
-        logprobs=NoLogprobs(), verification_width=8,
+        completion, torch.tensor([0], dtype=torch.int32, device=device), torch.tensor([13], device=device),
+        logprobs=RecordingLogprobs(), verification_width=8,
     )
     commit.prepare()
     if functional:
         commit.functional()
-        commit(torch.zeros((2, 4, 64)), acceptance=acceptance, inputs=inputs)
+        commit(torch.zeros((2, 4, 64), device=device), acceptance=acceptance, inputs=inputs)
     else:
         commit()
     records = completion.records[0]
@@ -370,5 +380,5 @@ def test_commit_rejects_invalid_reported_verification_width(bad_width):
         PreparedSpeculativeStateCommit(
             state, acceptance, inputs, slots, generations, live,
             completion, torch.tensor([0], dtype=torch.int32), torch.tensor([1]),
-            logprobs=NoLogprobs(), verification_width=bad_width,
+            logprobs=RecordingLogprobs(), verification_width=bad_width,
         )
