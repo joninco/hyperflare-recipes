@@ -73,8 +73,9 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
         vram_pin_step[dst_slot] = step_clock;
         vram_last_use[dst_slot] = step_clock;
 
-        uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
-        uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+        uint32_t cslot = 0;
+        uint64_t cookie = 0;
+        next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_DEMAND);
 
         TransferCommand cmd{};
         cmd.priority = PRIO_DEMAND;
@@ -503,8 +504,9 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
         vram_pin_step[dst_vram] = next_step;
         vram_last_use[dst_vram] = next_step;
 
-        uint64_t cookie = static_cast<uint64_t>(++dir_meta[9]);
-        uint32_t cslot = static_cast<uint32_t>(dir_meta[11]++ % static_cast<int64_t>(comp_slots));
+        uint32_t cslot = 0;
+        uint64_t cookie = 0;
+        next_cookie_slot(static_cast<uint32_t>(comp_slots), dir_meta, cslot, cookie, PRIO_PREFETCH);
 
         TransferCommand cmd{};
         cmd.priority = PRIO_PREFETCH;
