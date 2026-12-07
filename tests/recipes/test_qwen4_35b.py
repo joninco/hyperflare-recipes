@@ -1,0 +1,354 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for Qwen4-35B-A3B Spark checkpoints, mixed MXFP8/NVFP4 MoE, and calibrated MTP KV scales."""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+from ignition.preparation.checkpoint import CheckpointError
+
+from hyperflare_recipes.components.weights import DirectWeightLoader
+from hyperflare_recipes.recipes.qwen38.checkpoint import _validate_tensors
+from hyperflare_recipes.recipes.qwen38.checkpoint_schema import (
+    PLE_PREFIX,
+    expected_tensors,
+)
+from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
+from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE
+
+CUDA = pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires explicit CUDA_VISIBLE_DEVICES and FLARE_RUN_CUDA_TESTS=1",
+)
+
+
+def _lil_qwen4_quantization() -> dict:
+    return {
+        **{
+            f"model.language_model.layers.{layer}.mlp.experts": {
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+            }
+            for layer in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+        },
+        f"{PLE_PREFIX}.ngram_embedding": {"quant_algo": "FP8"},
+    }
+
+
+def test_qwen4_35b_recipe_sampling_defaults_and_ranges() -> None:
+    defaults = QWEN4_35B_RECIPE.sampling_defaults
+    assert defaults.temperature == 1.0
+    assert defaults.top_p == 0.95
+    assert defaults.top_k == 20
+    assert defaults.presence_penalty == 0.0
+    pp_range = defaults.ranges["presence_penalty"]
+    assert (pp_range.min, pp_range.max) == (0.0, 1.5)
+    by_alias = {ckpt.alias: ckpt for ckpt in QWEN4_35B_RECIPE.checkpoints}
+    assert set(by_alias) == {"qwen4-35b-a3b", "qwen4-35b-a3b-mxfp8", "qwen4-35b-a3b-hybrid"}
+    assert by_alias["qwen4-35b-a3b"].repository == "local-inference-lab/Qwen4-35B-A3B-NVFP4"
+    assert by_alias["qwen4-35b-a3b"].revision == "42496ec4a707b56858943534cf3cd5b5aab93f15"
+    assert by_alias["qwen4-35b-a3b-mxfp8"].repository == "eidonix/Qwen4-35B-A3B-MXFP8"
+    assert by_alias["qwen4-35b-a3b-mxfp8"].revision == "f1feaf4809b74ff9cb0e1db87f6946a115f4b3d5"
+    assert by_alias["qwen4-35b-a3b-hybrid"].repository == "eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid"
+    assert by_alias["qwen4-35b-a3b-hybrid"].revision == "4590c68c1b492faeb5385458e517aa9746225192"
+    assert "dflash2" in QWEN4_35B_RECIPE.speculative_methods
+
+
+def test_expected_tensors_for_mixed_mxfp8_nvfp4_qwen4_layout() -> None:
+    quant = _lil_qwen4_quantization()
+    quant["model.language_model.layers.1.mlp.experts"] = {"quant_algo": "MXFP8", "group_size": 32}
+    quant["model.language_model.layers.7.self_attn.q_proj"] = {"quant_algo": "MXFP8", "group_size": 32}
+    quant[f"{PLE_PREFIX}.ngram_embedding"] = {"quant_algo": "NVFP4", "group_size": 16}
+    tensors = {name: (dtype, shape) for name, dtype, shape in expected_tensors(quant, QWEN4_35B_GEOMETRY)}
+    assert tensors["model.language_model.layers.1.mlp.experts.0.gate_proj.weight"] == ("F8_E4M3", (512, 2048))
+    assert tensors["model.language_model.layers.1.mlp.experts.0.gate_proj.weight_scale"] == ("U8", (512, 64))
+    assert tensors["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"] == ("U8", (512, 1024))
+    assert tensors["model.language_model.layers.7.self_attn.q_proj.weight"] == ("F8_E4M3", (8192, 2048))
+    assert tensors["model.language_model.layers.7.self_attn.q_proj.weight_scale"] == ("U8", (8192, 64))
+    assert tensors["model.language_model.layers.3.self_attn.q_proj.weight"] == ("BF16", (8192, 2048))
+    assert tensors[f"{PLE_PREFIX}.ngram_embedding.shard_0.weight"] == ("U8", (1_250_028, 64))
+    assert tensors[f"{PLE_PREFIX}.ngram_embedding.shard_0.weight_scale"] == ("F8_E4M3", (1_250_028, 8))
+    assert tensors[f"{PLE_PREFIX}.ngram_embedding.weight_scale_2"] == ("F32", (1,))
+
+
+def test_linear_format_allows_calibrated_kv_scales_on_bf16_projections() -> None:
+    loader = DirectWeightLoader.__new__(DirectWeightLoader)
+    loader.quantization = {}
+    loader._sources = {
+        "model.language_model.layers.3.self_attn.k_proj.weight": SimpleNamespace(dtype=torch.bfloat16, ndim=2),
+        "model.language_model.layers.3.self_attn.k_proj.k_scale": SimpleNamespace(dtype=torch.float32, ndim=0),
+        "model.language_model.layers.3.self_attn.v_proj.weight": SimpleNamespace(dtype=torch.bfloat16, ndim=2),
+        "model.language_model.layers.3.self_attn.v_proj.v_scale": SimpleNamespace(dtype=torch.float32, ndim=0),
+    }
+    assert loader.linear_format("model.language_model.layers.3.self_attn.k_proj") == "bfloat16"
+    assert loader.linear_format("model.language_model.layers.3.self_attn.v_proj") == "bfloat16"
+    # Unrelated projections and mismatched scale suffixes must still be rejected.
+    loader._sources["model.language_model.layers.3.self_attn.o_proj.weight"] = SimpleNamespace(
+        dtype=torch.bfloat16, ndim=2
+    )
+    loader._sources["model.language_model.layers.3.self_attn.o_proj.k_scale"] = SimpleNamespace(
+        dtype=torch.float32, ndim=0
+    )
+    with pytest.raises(ValueError, match="missing quantized_layers declaration"):
+        loader.linear_format("model.language_model.layers.3.self_attn.o_proj")
+    loader._sources["model.language_model.layers.3.self_attn.k_proj.v_scale"] = SimpleNamespace(
+        dtype=torch.float32, ndim=0
+    )
+    with pytest.raises(ValueError, match="missing quantized_layers declaration"):
+        loader.linear_format("model.language_model.layers.3.self_attn.k_proj")
+
+
+def test_validate_tensors_accepts_paired_mtp_kv_scales_and_rejects_unpaired() -> None:
+    quant = _lil_qwen4_quantization()
+    base = {
+        name: SimpleNamespace(dtype=dtype[0] if isinstance(dtype, tuple) else dtype, shape=shape)
+        for name, dtype, shape in expected_tensors(quant, QWEN4_35B_GEOMETRY)
+    }
+    k_name = "mtp.layers.0.self_attn.k_proj.k_scale"
+    v_name = "mtp.layers.0.self_attn.v_proj.v_scale"
+
+    paired = {
+        **base,
+        k_name: SimpleNamespace(dtype="F32", shape=(1,)),
+        v_name: SimpleNamespace(dtype="F32", shape=()),
+    }
+    _validate_tensors(paired, quant, QWEN4_35B_GEOMETRY)
+
+    unpaired = {**base, k_name: SimpleNamespace(dtype="F32", shape=(1,))}
+    with pytest.raises(CheckpointError, match="unpaired KV cache scale"):
+        _validate_tensors(unpaired, quant, QWEN4_35B_GEOMETRY)
+
+
+def test_mtp_weight_loader_loads_and_validates_kv_scales(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MTPWeightLoader shares paired k_scale/v_scale loading with QwenWeightLoader."""
+    from ignition.preparation import persistent
+
+    from hyperflare_recipes.recipes.qwen38.mtp_weights import MTPWeightLoader
+
+    monkeypatch.setattr(persistent, "persistent_copy", lambda tensor: tensor.clone())
+    k_path = "mtp.layers.0.self_attn.k_proj.k_scale"
+    v_path = "mtp.layers.0.self_attn.v_proj.v_scale"
+    tensors = {
+        k_path: torch.tensor([0.25], dtype=torch.float32),
+        v_path: torch.tensor([0.5], dtype=torch.float32),
+    }
+    loader = object.__new__(MTPWeightLoader)
+    loader._sources = dict.fromkeys(tensors)
+    loader.load_tensor = lambda path, *, temporary=False: tensors[path]
+
+    scales = loader.load_qsa_kv_scales("mtp.layers.0.self_attn")
+    assert set(scales) == {"k_scale", "v_scale"}
+    assert scales["k_scale"].shape == (1,) and float(scales["k_scale"].item()) == 0.25
+    assert scales["v_scale"].shape == (1,) and float(scales["v_scale"].item()) == 0.5
+
+    # Absent scales return an empty dict.
+    loader._sources = {}
+    assert loader.load_qsa_kv_scales("mtp.layers.0.self_attn") == {}
+
+    # Unpaired scales are rejected.
+    loader._sources = {k_path: object()}
+    with pytest.raises(CheckpointError, match="must be paired"):
+        loader.load_qsa_kv_scales("mtp.layers.0.self_attn")
+
+    # Non-positive scales are rejected.
+    loader._sources = {k_path: object(), v_path: object()}
+    loader.load_tensor = lambda _path, *, temporary=False: torch.tensor([0.0], dtype=torch.float32)
+    with pytest.raises(CheckpointError, match="finite and positive"):
+        loader.load_qsa_kv_scales("mtp.layers.0.self_attn")
+
+
+def test_hybrid_mxfp8_nvfp4_load_experts_with_force_moe_decode_a16() -> None:
+    """Hybrid checkpoints route MXFP8 layers to MXFP8 A8 even under force_moe_decode_a16."""
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
+
+    calls = []
+    loader = object.__new__(QwenWeightLoader)
+    loader.geometry = QWEN4_35B_GEOMETRY
+    loader.shard = TensorParallelShard(0, 1)
+    loader.force_moe_decode_a16 = True
+    loader.expert_scale_compression = None
+    loader._require_open = lambda: None
+    loader._sources = {
+        f"model.language_model.layers.16.mlp.experts.{e}.{proj}.{suffix}": torch.tensor(1.0, dtype=torch.float32)
+        for e in (0, 1)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+        for suffix in ("weight_scale_2", "input_scale")
+    }
+    loader.quantization = {
+        "model.language_model.layers.0.mlp.experts": {
+            "quant_algo": "MXFP8",
+            "group_size": 32,
+        },
+        "model.language_model.layers.16.mlp.experts": {
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+        },
+    }
+    loader.load_mxfp8_experts = lambda prefixes, **kw: calls.append(("mxfp8", len(prefixes), kw)) or "mxfp8_res"
+    loader.load_fp4_experts = lambda prefixes, **kw: calls.append(("fp4", len(prefixes), kw)) or "fp4_res"
+
+    assert loader.load_experts(0, expert_ids=(0, 1)) == "mxfp8_res"
+    assert loader.load_experts(16, expert_ids=(0, 1)) == "fp4_res"
+    assert calls[0][0] == "mxfp8" and calls[0][1] == 2 and calls[0][2]["intermediate_range"] == (0, 512)
+    assert calls[1][0] == "fp4" and calls[1][2]["format"] == "nvfp4" and calls[1][2]["activation_mode"] == "a16"
+    assert calls[1][2]["a4_prefill"] is True
+
+
+def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    """QwenMoeWeights.load reads a4_prefill from prepared experts and falls back to layer format."""
+    from hyperflare_recipes.recipes.qwen38 import moe as qwen_moe
+
+    monkeypatch.setattr(qwen_moe.SharedExpertWeights, "load", classmethod(lambda cls, _l, _layer: "shared"))
+
+    # Path 1: PreparedExperts exposes plan.activation.a4_prefill directly (no duplicate expert_format lookup).
+    prepared_by_layer = {
+        0: SimpleNamespace(plan=SimpleNamespace(activation=SimpleNamespace(a4_prefill=False))),
+        16: SimpleNamespace(plan=SimpleNamespace(activation=SimpleNamespace(a4_prefill=True))),
+    }
+    loader_with_plan = SimpleNamespace(
+        force_moe_decode_a16=True,
+        device=torch.device("cpu"),
+        shard=SimpleNamespace(world_size=1),
+        quantization={},
+        load_tensor=lambda _name: torch.zeros(1),
+        load_experts=lambda layer, scale_scratch=None: prepared_by_layer[layer],
+    )
+    assert qwen_moe.QwenMoeWeights.load(loader_with_plan, 0).experts_a4_prefill is False
+    assert qwen_moe.QwenMoeWeights.load(loader_with_plan, 16).experts_a4_prefill is True
+
+    # Path 2: Fallback (e.g. offloaded scales without .plan) checks quantization metadata.
+    loader_fallback = SimpleNamespace(
+        force_moe_decode_a16=True,
+        device=torch.device("cpu"),
+        shard=SimpleNamespace(world_size=1),
+        quantization={
+            "model.language_model.layers.0.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32},
+            "model.language_model.layers.16.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+        },
+        load_tensor=lambda _name: torch.zeros(1),
+        load_experts=lambda _layer, scale_scratch=None: "offloaded_scales",
+    )
+    assert qwen_moe.QwenMoeWeights.load(loader_fallback, 0).experts_a4_prefill is False
+    assert qwen_moe.QwenMoeWeights.load(loader_fallback, 16).experts_a4_prefill is True
+
+
+def test_load_experts_rejects_expert_scale_compression_on_mxfp8_layer() -> None:
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
+
+    loader = object.__new__(QwenWeightLoader)
+    loader._require_open = lambda: None
+    loader.geometry = QWEN4_35B_GEOMETRY
+    loader.shard = TensorParallelShard(0, 1)
+    loader.force_moe_decode_a16 = False
+    loader.expert_scale_compression = "csf"
+    loader.quantization = {
+        "model.language_model.layers.0.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32},
+    }
+    with pytest.raises(ValueError, match="NVFP4 routed experts"):
+        loader.load_experts(0, expert_ids=(0,))
+
+
+def test_load_bf16_experts_as_nvfp4_rejects_half_fused_sources() -> None:
+    loader = object.__new__(DirectWeightLoader)
+    loader._require_open = lambda: None
+    loader._sources = {
+        "mtp.layers.0.mlp.experts.gate_up_proj": torch.zeros((4, 512, 256), dtype=torch.bfloat16),
+    }
+    with pytest.raises(ValueError, match="both gate_up_proj and down_proj"):
+        loader.load_bf16_experts_as_nvfp4(
+            "mtp.layers.0.mlp.experts",
+            num_experts=4,
+            hidden_size=256,
+            intermediate_size=256,
+        )
+
+
+@CUDA
+def test_load_bf16_experts_as_nvfp4_fused_3d_gate_up_parity(tmp_path) -> None:
+    from safetensors.torch import save_file
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    num_experts, intermediate, hidden = 4, 256, 256
+    gate = torch.randn((num_experts, intermediate, hidden), dtype=torch.bfloat16) * 0.25
+    up = torch.randn((num_experts, intermediate, hidden), dtype=torch.bfloat16) * 0.25
+    down = torch.randn((num_experts, hidden, intermediate), dtype=torch.bfloat16) * 0.25
+    # Transformers Qwen4ExpTextExperts packs gate in [:I] and up in [I:].
+    gate_up = torch.cat((gate, up), dim=1).contiguous()
+
+    shard_name = "mtp.safetensors"
+    shard_path = tmp_path / shard_name
+    save_file(
+        {
+            "mtp.layers.0.mlp.experts.gate_up_proj": gate_up,
+            "mtp.layers.0.mlp.experts.down_proj": down,
+        },
+        str(shard_path),
+    )
+
+    raw = shard_path.read_bytes()
+    header_len = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8 : 8 + header_len])
+    data_start = 8 + header_len
+    records = {
+        name: SimpleNamespace(
+            shard=shard_name,
+            dtype=meta["dtype"],
+            shape=tuple(meta["shape"]),
+            offset=data_start + meta["data_offsets"][0],
+            nbytes=meta["data_offsets"][1] - meta["data_offsets"][0],
+        )
+        for name, meta in header.items()
+        if name != "__metadata__"
+    }
+    manifest = SimpleNamespace(snapshot=tmp_path, tensors=records, shards=(shard_name,), index_path=None)
+
+    with DirectWeightLoader(manifest, device) as loader:
+        packed = loader.load_bf16_experts_as_nvfp4(
+            "mtp.layers.0.mlp.experts",
+            num_experts=num_experts,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+        )
+    assert packed.num_experts == num_experts
+    assert packed.hidden_size == hidden
+    assert packed.intermediate_size == intermediate
+    assert packed.w1_fp4.nbytes == num_experts * 2 * intermediate * (hidden // 2)
+    assert packed.w2_fp4.nbytes == num_experts * hidden * (intermediate // 2)
+
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.recipes.qwen38.tuning import preparation_session
+
+    x = torch.randn((4, hidden), dtype=torch.bfloat16, device=device)
+    topk_ids = torch.tensor([[0], [1], [2], [3]], dtype=torch.int32, device=device)
+    topk_weights = torch.ones((4, 1), dtype=torch.float32, device=device)
+    out = torch.empty_like(x)
+    with preparation_session(device=device, checkpoint="test-qwen4-35b-mtp") as session:
+        routed = PreparedRoutedExperts(
+            x, packed, topk_ids, topk_weights, out, session=session, name="test.mtp_experts"
+        )
+        session.tune()
+    routed()
+    torch.cuda.synchronize(device)
+
+    # Compare each token's output against canonical BF16 F.silu(gate(x)) * up(x) @ down.T.
+    for e in range(num_experts):
+        xe = x[e : e + 1]
+        ref = F.linear(F.silu(F.linear(xe, gate[e].to(device))) * F.linear(xe, up[e].to(device)), down[e].to(device))
+        swapped = F.linear(
+            F.silu(F.linear(xe, up[e].to(device))) * F.linear(xe, gate[e].to(device)), down[e].to(device)
+        )
+        cos = F.cosine_similarity(out[e : e + 1].float().flatten(), ref.float().flatten(), dim=0).item()
+        cos_swapped = F.cosine_similarity(out[e : e + 1].float().flatten(), swapped.float().flatten(), dim=0).item()
+        assert cos > 0.97, f"expert {e} cosine {cos:.4f} too low (gate/up swap or scale error)"
+        assert cos > cos_swapped + 0.15, f"expert {e} cosine {cos:.4f} not clearly above swapped {cos_swapped:.4f}"

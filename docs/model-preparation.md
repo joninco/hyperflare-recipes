@@ -628,6 +628,55 @@ The graph publishes GPU-produced lookup IDs before layer
 0 and waits for row delivery at the layer-1 consumer. Disk and RAM delivery
 use the same prepared model graphs; the flag selects table storage only.
 
+## Qwen4 35B A3B
+
+The `qwen4_35b` recipe prepares `Qwen4MoeForConditionalGeneration` checkpoints
+with 40 decoder layers (30 Gated DeltaNet and 10 QSA), hidden width 2,048,
+256 routed experts (top-8 active), one MTP draft layer, and a 160M-row layer-1
+PLE table. Single-GPU TP1 deployment on NVIDIA DGX Spark (GB10, SM121) is
+supported across three pinned checkpoints; MXFP8 routed experts in
+`qwen4-35b-a3b-mxfp8` and `qwen4-35b-a3b-hybrid` require SM120/121 (only
+all-NVFP4 `qwen4-35b-a3b` targets SM103), and TP2, TP4, SM120, and SM103 are
+not yet hardware-validated:
+
+- `qwen4-35b-a3b` selects `local-inference-lab/Qwen4-35B-A3B-NVFP4`: calibrated
+  NVFP4 routed experts, MXFP8 GDN/QSA projections, calibrated FP8 KV cache
+  scales, BF16 MTP/vision/shared experts, and an `FP8_E4M3_GLOBAL` PLE table
+  (19.1 GiB on disk).
+- `qwen4-35b-a3b-mxfp8` selects `eidonix/Qwen4-35B-A3B-MXFP8`: all 40 routed
+  MoE layers and layers 4–39 dense GDN/QSA/shared-expert projections in MXFP8
+  (block-32 E8M0), BF16 layers 0–3 dense projections and QSA indexers,
+  calibrated FP8 KV scales, and an `FP8_E4M3_GLOBAL` PLE table (35.90 GiB
+  resident target GPU weights excluding draft; measured serving KV headroom on
+  a 128 GiB DGX Spark is 71.4 GiB with disk-backed PLE and 53.3 GiB with
+  RAM-backed PLE).
+- `qwen4-35b-a3b-hybrid` selects `eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid`:
+  the 12 most KLD-sensitive routed MoE layers (`1,4,5,6,8,10–16`) in MXFP8,
+  28 routed MoE layers in calibrated NVFP4, layers 4–39 dense projections in
+  MXFP8, BF16 layers 0–3 dense projections and QSA indexers, calibrated FP8 KV
+  scales, and an `NVFP4_E4M3_GLOBAL` PLE table (26.06 GiB resident target GPU
+  weights excluding draft, 38.4 GiB total checkpoint; measured serving KV
+  headroom on a 128 GiB DGX Spark is 81.2 GiB with disk-backed PLE).
+
+Export for a single DGX Spark (GB10, SM121):
+
+```sh
+.venv/bin/ignition export qwen4-35b-a3b-mxfp8 --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 --mtp-expert-quantization nvfp4
+.venv/bin/ignition export qwen4-35b-a3b-hybrid --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 --force-moe-decode-a16 --mtp-expert-quantization nvfp4
+```
+
+`--force-moe-decode-a16` applies BF16-activation W4A16 decode kernels to NVFP4
+routed MoE layers while leaving MXFP8 routed MoE layers on MXFP8 A8 kernels.
+Checkpoints that store fused 3D BF16 MTP routed experts (`gate_up_proj` /
+`down_proj`) require explicit `--mtp-expert-quantization nvfp4` when exporting
+with MTP speculation (or `--no-mtp` / `--speculative-method dflash2` to skip
+MTP experts). `qwen4-35b-a3b` and `qwen4-35b-a3b-mxfp8` use `FP8_E4M3_GLOBAL`
+engram tables; `qwen4-35b-a3b-hybrid` uses `NVFP4_E4M3_GLOBAL`. When serving
+`qwen4-35b-a3b-mxfp8` on a 128 GiB DGX Spark,
+`flare run CORE --embedding-table-storage ram` keeps the 19.1 GiB FP8 PLE table
+in RAM with 53.3 GiB of KV cache (~4.76M KV tokens); for `qwen4-35b-a3b-hybrid`,
+default disk-backed PLE leaves 81.2 GiB of KV cache (~7.26M KV tokens).
+
 ## GLM 5.3 Flash
 
 The GLM recipe supports one, two, or four GPUs, including TP1 on DGX Station.

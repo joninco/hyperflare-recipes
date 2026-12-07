@@ -97,6 +97,17 @@ class QwenMoeWeights:
             if tiered_packer is not None
             else loader.load_experts(layer, scale_scratch=scale_scratch)
         )
+        plan = getattr(experts, "plan", None)
+        activation = getattr(plan, "activation", None)
+        if activation is not None and hasattr(activation, "a4_prefill"):
+            experts_a4_prefill = bool(activation.a4_prefill)
+        elif loader.force_moe_decode_a16:
+            from ignition.preparation.quantization import expert_format
+
+            fmt, _ = expert_format(loader.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+            experts_a4_prefill = fmt in ("nvfp4", "nvfp4_csf")
+        else:
+            experts_a4_prefill = False
         device = torch.device(loader.device)
         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
         shared_replicated = (
@@ -107,7 +118,7 @@ class QwenMoeWeights:
                 and tiered_packer is None
                 and layer >= 1
                 and loader.shard.world_size > 1
-                and loader.force_moe_decode_a16
+                and experts_a4_prefill
             )
             else None
         )
@@ -115,7 +126,7 @@ class QwenMoeWeights:
             router,
             experts,
             shared,
-            experts_a4_prefill=loader.force_moe_decode_a16,
+            experts_a4_prefill=experts_a4_prefill,
             shared_replicated=shared_replicated,
         )
 

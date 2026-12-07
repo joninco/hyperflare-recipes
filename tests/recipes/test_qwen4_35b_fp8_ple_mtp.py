@@ -397,8 +397,12 @@ def test_qwen4_fp8_ple_and_kv_scale_validation():
     mtp_scale = dict(base_tensors)
     mtp_scale["mtp.layers.0.self_attn.k_proj.k_scale"] = tinfo()
     mtp_scale["mtp.layers.0.self_attn.v_proj.v_scale"] = tinfo()
-    with pytest.raises(CheckpointError):
-        _validate_tensors(mtp_scale, cfg["quantization_config"]["quantized_layers"], geometry=g)
+    _validate_tensors(mtp_scale, cfg["quantization_config"]["quantized_layers"], geometry=g)
+
+    mtp_unpaired = dict(base_tensors)
+    mtp_unpaired["mtp.layers.0.self_attn.k_proj.k_scale"] = tinfo()
+    with pytest.raises(CheckpointError, match="unpaired KV cache scale"):
+        _validate_tensors(mtp_unpaired, cfg["quantization_config"]["quantized_layers"], geometry=g)
 
 
 def test_direct_weight_loader_linear_format_allows_bf16_kv_scales():

@@ -208,6 +208,25 @@ class QwenWeightLoader(DirectWeightLoader):
                 )
         return result
 
+    def load_qsa_kv_scales(self, prefix: str) -> dict[str, object]:
+        k_scale_name = f"{prefix}.k_proj.k_scale"
+        v_scale_name = f"{prefix}.v_proj.v_scale"
+        has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
+        if has_k != has_v:
+            raise CheckpointError(f"{prefix}: k_proj.k_scale and v_proj.v_scale must be paired")
+        if not has_k:
+            return {}
+        import torch
+        from ignition.preparation.persistent import persistent_copy
+
+        scales: dict[str, object] = {}
+        for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
+            scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
+            if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
+                raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
+            scales[key] = persistent_copy(scale)
+        return scales
+
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
         g = self.geometry
         kv = tuple(head * g.head_dim for head in self.shard.replicated_partition(g.num_key_value_heads))
@@ -218,20 +237,7 @@ class QwenWeightLoader(DirectWeightLoader):
             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
             "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
         }
-        k_scale_name = f"{prefix}.k_proj.k_scale"
-        v_scale_name = f"{prefix}.v_proj.v_scale"
-        has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
-        if has_k != has_v:
-            raise CheckpointError(f"{prefix}: k_proj.k_scale and v_proj.v_scale must be paired")
-        if has_k:
-            import torch
-            from ignition.preparation.persistent import persistent_copy
-
-            for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
-                scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
-                if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
-                    raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
-                out[key] = persistent_copy(scale)
+        out.update(self.load_qsa_kv_scales(prefix))
         return out
 
     def load_experts(
@@ -251,6 +257,18 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
+        if self.expert_scale_compression is not None:
+            if fmt not in ("nvfp4", "nvfp4_csf"):
+                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
+            if scale_scratch is None:
+                raise ValueError("Qwen expert scale compression requires scale_scratch")
+        if fmt == "mxfp8":
+            return self.load_mxfp8_experts(
+                tuple(f"{prefix}.{expert}" for expert in ids),
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
+            )
         if self.force_moe_decode_a16:
             if fmt not in ("nvfp4", "nvfp4_csf"):
                 raise ValueError("force_moe_decode_a16 requires calibrated NVFP4 routed experts")
@@ -258,11 +276,6 @@ class QwenWeightLoader(DirectWeightLoader):
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
             activation_options["a4_prefill"] = True
-        if self.expert_scale_compression is not None:
-            if fmt not in ("nvfp4", "nvfp4_csf"):
-                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
-            if scale_scratch is None:
-                raise ValueError("Qwen expert scale compression requires scale_scratch")
         if fmt != "nvfp4_csf":
             return self.load_fp4_experts(
                 tuple(f"{prefix}.{expert}" for expert in ids),

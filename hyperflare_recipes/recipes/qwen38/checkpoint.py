@@ -262,6 +262,11 @@ def _validate_tensors(
                 f"{qwen38.TEXT_PREFIX}.layers.{layer}.self_attn.v_proj.v_scale",
             )
             for layer in geometry.qsa_layers
+        ) + (
+            (
+                "mtp.layers.0.self_attn.k_proj.k_scale",
+                "mtp.layers.0.self_attn.v_proj.v_scale",
+            ),
         )
     )
     for k_name, v_name in qsa_kv_scale_pairs:

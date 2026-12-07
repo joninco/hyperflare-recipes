@@ -197,6 +197,7 @@ class MTPWeights:
                 del values
             for mixer in (module.layers[0].attn_hyper_connection, module.layers[0].mlp_hyper_connection):
                 packed_down_projection(mixer)
+            mtp_kv_scales = loader.load_qsa_kv_scales("mtp.layers.0.self_attn")
             shared = loader.load_shared()
             moe = QwenMoeWeights(loader.load_tensor("mtp.layers.0.mlp.gate.weight"),
                                 loader.load_experts(), shared)
@@ -209,7 +210,7 @@ class MTPWeights:
             attention_module.get_submodule(name).weight = torch.nn.Parameter(value, requires_grad=False)
         attention_module.register_buffer("packed_qkv", qkv, persistent=False)
         attention = {"qkv_proj": qkv, **{name: attention_module.get_submodule(name).weight
-                     for name in ("o_proj", "indexer.index_qk_proj")}}
+                     for name in ("o_proj", "indexer.index_qk_proj")}, **mtp_kv_scales}
         # Drafts read the vocabulary through an NVFP4 copy of the BF16 head: a proposal
         # distribution only has to be the q that generated it; verification keeps BF16.
         draft_head = nvfp4_draft_head(lm_head_weight)

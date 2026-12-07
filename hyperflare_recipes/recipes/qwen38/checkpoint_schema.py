@@ -205,7 +205,18 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
         from ignition.preparation.quantization import expert_format
 
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
-        expert_quant = ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF") if fmt == "nvfp4_csf" else "MXFP4" if fmt == "mxfp4" else "W4A16_NVFP4" if mode == "a16" else "NVFP4"
+        if fmt == "nvfp4_csf":
+            expert_quant = (
+                "CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF"
+            )
+        elif fmt == "mxfp8":
+            expert_quant = "MXFP8"
+        elif fmt == "mxfp4":
+            expert_quant = "MXFP4"
+        elif fmt == "nvfp4":
+            expert_quant = "W4A16_NVFP4" if mode == "a16" else "NVFP4"
+        else:
+            raise ValueError(f"{prefix}.experts: unsupported expert format {fmt!r}")
     for proj, rows, columns in (
         ("gate_proj", shared_intermediate, hidden),
         ("up_proj", shared_intermediate, hidden),
