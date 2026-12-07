@@ -901,6 +901,27 @@ class TieredMoeAttachment:
         return f"hdr:{hashlib.sha256('\0'.join(headers).encode()).hexdigest()[:16]}"
 
     @classmethod
+    def _resolve_checkpoint_key(
+        cls,
+        *,
+        checkpoint_key: str | None,
+        manifest: Any,
+        rank: int,
+        world_size: int,
+        group: Any,
+    ) -> str | None:
+        if checkpoint_key is not None or manifest is None:
+            return checkpoint_key
+        if group is not None and world_size > 1:
+            import torch.distributed as dist
+
+            if dist.is_available() and dist.is_initialized():
+                payload: list[str | None] = [cls.checkpoint_key_for(manifest) if rank == 0 else None]
+                dist.broadcast_object_list(payload, group_src=0, group=group)
+                return payload[0]
+        return cls.checkpoint_key_for(manifest)
+
+    @classmethod
     def configure(
         cls,
         params: Any,
@@ -914,6 +935,8 @@ class TieredMoeAttachment:
         kernel_cache: Path,
         hub_cache: Path | str | None = None,
         checkpoint_key: str | None = None,
+        manifest: Any = None,
+        group: Any = None,
         s_active_decode: int = 64,
         s_active_prefill: int = 64,
         max_decode_tokens: int = 8,
@@ -926,41 +949,51 @@ class TieredMoeAttachment:
         lcm_shards: int | None = None,
     ) -> TieredMoeAttachment:
         use_rank_subdir = world_size > 1 or (lcm_shards is not None and lcm_shards > 1)
-        if params is None or not params.enabled:
-            if params is not None and getattr(params, "extents_dir", None) is not None:
-                base_extents_dir = Path(params.extents_dir)
-                extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if use_rank_subdir else base_extents_dir
-                cfg = TieredMoeConfig(
-                    num_layers=num_layers,
-                    num_experts=num_experts,
-                    hidden_size=hidden_size,
-                    intermediate_size=intermediate_size,
-                    top_k=top_k,
-                    extents_dir=extents_dir,
-                    predictor_mode="none",
-                    predictor_weights_path=None,
-                    s_active_decode=s_active_decode,
-                    s_active_prefill=s_active_prefill,
-                    max_decode_tokens=max_decode_tokens,
-                    is_sigmoid_router=is_sigmoid_router,
-                    router_score_mode=router_score_mode,
-                    k_dma=k_dma,
-                    k_nvme=k_nvme,
-                    rank=rank,
-                    world_size=world_size,
-                    lcm_shards=lcm_shards,
-                    shared_base_dir=base_extents_dir,
-                    model_tag=model_tag,
-                    checkpoint_key=checkpoint_key,
-                )
-                return cls(
-                    params,
-                    cfg,
-                    packer=None,
-                    slab_packer=TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards),
-                    kernel_cache=kernel_cache,
-                )
+        needs_extents = params is not None and (
+            bool(params.enabled) or getattr(params, "extents_dir", None) is not None
+        )
+        if not needs_extents:
             return cls(params)
+        checkpoint_key = cls._resolve_checkpoint_key(
+            checkpoint_key=checkpoint_key,
+            manifest=manifest,
+            rank=rank,
+            world_size=world_size,
+            group=group,
+        )
+        if not params.enabled:
+            base_extents_dir = Path(params.extents_dir)
+            extents_dir = base_extents_dir / f"tp{world_size}_rank{rank}" if use_rank_subdir else base_extents_dir
+            cfg = TieredMoeConfig(
+                num_layers=num_layers,
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                intermediate_size=intermediate_size,
+                top_k=top_k,
+                extents_dir=extents_dir,
+                predictor_mode="none",
+                predictor_weights_path=None,
+                s_active_decode=s_active_decode,
+                s_active_prefill=s_active_prefill,
+                max_decode_tokens=max_decode_tokens,
+                is_sigmoid_router=is_sigmoid_router,
+                router_score_mode=router_score_mode,
+                k_dma=k_dma,
+                k_nvme=k_nvme,
+                rank=rank,
+                world_size=world_size,
+                lcm_shards=lcm_shards,
+                shared_base_dir=base_extents_dir,
+                model_tag=model_tag,
+                checkpoint_key=checkpoint_key,
+            )
+            return cls(
+                params,
+                cfg,
+                packer=None,
+                slab_packer=TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards),
+                kernel_cache=kernel_cache,
+            )
         mode = params.resolved_predictor_mode() if hasattr(params, "resolved_predictor_mode") else params.predictor_mode
         default_tag = getattr(params, "default_predictor_model", None) or model_tag
         weights_path = resolve_predictor_weights(
@@ -969,7 +1002,8 @@ class TieredMoeAttachment:
             model_tag=default_tag,
             hub_cache=hub_cache,
         )
-        default_subdir = f"{model_tag}-{checkpoint_key}" if checkpoint_key else model_tag
+        safe_key = checkpoint_key.replace(":", "-") if checkpoint_key else None
+        default_subdir = f"{model_tag}-{safe_key}" if safe_key else model_tag
         base_extents_dir = (
             Path(params.extents_dir)
             if params.extents_dir is not None

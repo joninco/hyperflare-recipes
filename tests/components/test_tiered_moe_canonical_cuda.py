@@ -2003,3 +2003,87 @@ def test_cuda_native_n64_geometry_and_atom_count_guards(tmp_path: Path, kernel_m
     finally:
         control.close()
 
+    # 4. Tail-padded W4A8 RP (n64_repack == 0) where b_w1 + b_w2 > atoms_per_expert * atom_bytes:
+    #    H=256, i_atom=64, C=1 -> atom_bytes=24576 (6*4096), b_w1=32768, b_w2=16384 (sum=49152).
+    #    Out-of-place unpack stays allowed, while in-place init and wait_and_gather must reject it.
+    h_pad, i_pad = 256, 64
+    atom_pad = 2 * i_pad * (h_pad // 2) + h_pad * (i_pad // 2)
+    b_w1_pad, b_w2_pad = 32768, 16384
+    sfb_pad = 4096
+    slab_pad = atom_pad + sfb_pad
+    assert atom_pad == 24576 and atom_pad % 4096 == 0 and b_w1_pad + b_w2_pad > atom_pad
+
+    raw_pad = torch.zeros((1, atom_pad), dtype=torch.uint8, device=device)
+    dst_w1_pad = torch.zeros((1, b_w1_pad), dtype=torch.uint8, device=device)
+    dst_w2_pad = torch.zeros((1, b_w2_pad), dtype=torch.uint8, device=device)
+    mod.tiered_moe_unpack_w4a8_from_atoms(
+        raw_pad, dst_w1_pad, dst_w2_pad, atom_pad, 1, atom_pad, h_pad, i_pad, 0,
+    )
+    torch.cuda.synchronize(device)
+
+    ctrl_p, pool_p, status_p, lw_p, po_p, st_p, act_p, stg_p = _alloc_canonical_harness(
+        device=device, L=1, E=2, slab_bytes=slab_pad, vram_slots=4, s_active=2,
+        b_w1=b_w1_pad, b_w2=b_w2_pad, b_w1s=2048, b_w2s=2048,
+        ring_capacity=32, completion_slots=32,
+    )
+    layer_scales_p = tuple(torch.ones((2,), dtype=torch.float32, device=device) for _ in range(4))
+    try:
+        with pytest.raises(RuntimeError, match="in-place canonical writeback"):
+            mod.tiered_moe_init(
+                st_p[0], st_p[1], st_p[2], lw_p, po_p,
+                *st_p[3:22], status_p,
+                1, 2, slab_pad, 2, 2, 2, 2,
+                st_p[22], st_p[23], st_p[24], st_p[25], st_p[26], st_p[27],
+                pool_p, stg_p[0], stg_p[1],
+                1, atom_pad, sfb_pad, b_w1_pad, b_w2_pad, h_pad, i_pad, 0,
+                st_p[28],
+            )
+        with pytest.raises(RuntimeError, match="in-place canonical writeback"):
+            mod.tiered_moe_wait_and_gather(
+                st_p[0], st_p[1], st_p[2], pool_p,
+                st_p[3], st_p[4], st_p[5], st_p[6], st_p[9], st_p[10],
+                st_p[13], st_p[16], st_p[18], st_p[20],
+                *act_p[:5], *stg_p, *layer_scales_p,
+                0, 2, slab_pad, b_w1_pad, b_w2_pad, 2048, 2048,
+                st_p[22], st_p[23], st_p[24], st_p[25], st_p[27], act_p[5],
+                1, atom_pad, sfb_pad, h_pad, i_pad, 0,
+            )
+
+        # 5. Valid in-place RP geometry (H=256, i_atom=128, C=1 -> atom=49152, b_w1=32768, b_w2=16384):
+        #    init and wait_and_gather reject mismatched slab_bytes, and wait_and_gather rejects SFB overflow.
+        atom_ok = 2 * 128 * 128 + 256 * 64  # 49152 = 12 * 4096
+        sfb_ok = 4096
+        slab_ok = atom_ok + sfb_ok  # 53248
+        with pytest.raises(RuntimeError, match="canonical slab_bytes"):
+            mod.tiered_moe_init(
+                st_p[0], st_p[1], st_p[2], lw_p, po_p,
+                *st_p[3:22], status_p,
+                1, 2, slab_ok + 4096, 2, 2, 2, 2,
+                st_p[22], st_p[23], st_p[24], st_p[25], st_p[26], st_p[27],
+                pool_p, stg_p[0], stg_p[1],
+                1, atom_ok, sfb_ok, 32768, 16384, 256, 128, 0,
+                st_p[28],
+            )
+        with pytest.raises(RuntimeError, match="canonical slab_bytes"):
+            mod.tiered_moe_wait_and_gather(
+                st_p[0], st_p[1], st_p[2], pool_p,
+                st_p[3], st_p[4], st_p[5], st_p[6], st_p[9], st_p[10],
+                st_p[13], st_p[16], st_p[18], st_p[20],
+                *act_p[:5], *stg_p, *layer_scales_p,
+                0, 2, slab_ok + 4096, 32768, 16384, 2048, 2048,
+                st_p[22], st_p[23], st_p[24], st_p[25], st_p[27], act_p[5],
+                1, atom_ok, sfb_ok, 256, 128, 0,
+            )
+        with pytest.raises(RuntimeError, match="SFB bytes"):
+            mod.tiered_moe_wait_and_gather(
+                st_p[0], st_p[1], st_p[2], pool_p,
+                st_p[3], st_p[4], st_p[5], st_p[6], st_p[9], st_p[10],
+                st_p[13], st_p[16], st_p[18], st_p[20],
+                *act_p[:5], *stg_p, *layer_scales_p,
+                0, 2, slab_ok, 32768, 16384, 4096, 4096,
+                st_p[22], st_p[23], st_p[24], st_p[25], st_p[27], act_p[5],
+                1, atom_ok, sfb_ok, 256, 128, 0,
+            )
+    finally:
+        ctrl_p.close()
+

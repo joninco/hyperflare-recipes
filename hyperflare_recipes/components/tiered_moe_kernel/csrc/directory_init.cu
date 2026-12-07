@@ -517,7 +517,13 @@ void tiered_moe_init(
         TORCH_CHECK(s_active_max > 0, "canonical init unpack requires positive s_active_max");
         validate_canonical_unpack_geometry(
             atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack, b_w1, b_w2,
-            "tiered_moe_init");
+            "tiered_moe_init", /*require_inplace_fit=*/true);
+        const int64_t expected_slab =
+            static_cast<int64_t>(atoms_per_expert) * atom_bytes + sfb_bytes;
+        TORCH_CHECK(
+            slab_bytes == expected_slab,
+            "tiered_moe_init: canonical slab_bytes (", slab_bytes,
+            ") != atoms_per_expert * atom_bytes + sfb_bytes (", expected_slab, ")");
         // Materialize tiered_moe_init_unpack_w4a8_kernel before tiered_moe_init_kernel launches so
         // CUDA lazy module loading cannot deadlock against the concurrent host DMA worker.
         static uint64_t init_unpack_loaded_mask = 0;

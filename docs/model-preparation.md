@@ -780,8 +780,11 @@ canonical buckets whose count `lcm_shards` must divide 24 and be divisible by
 the deployment's TP width (for single deployments, `lcm_shards` defaults to the
 TP width; unified multi-deployment exports choose the LCM of the requested TP
 widths). Each bucket spans a fixed contiguous range of table rows, and each rank
-owns `lcm_shards / TP` consecutive buckets so TP1, TP2, TP3, TP4, and TP6
-deployments share identical Engram table segments inside a unified core. Every
+owns `lcm_shards / TP` consecutive buckets so unified deployments share
+identical Engram table segments inside one core. Unified Engram segment
+sharing is qualified on SM120 for TP1, TP2, and TP4 (`lcm_shards = 4`);
+TP3 and TP6 sharing (`lcm_shards = 12`) is implemented without full
+unified-export qualification. Every
 host stores full Engram tables in checkpoint row order; local ranks share table
 reads and bounded host caching. Graphs request canonical table rows, and each
 rank selects its head columns for the partial projection before reduction.

@@ -54,7 +54,8 @@ inline void validate_canonical_unpack_geometry(
     int32_t n64_repack,
     int64_t b_w1,
     int64_t b_w2,
-    const char* label
+    const char* label,
+    bool require_inplace_fit = false
 ) {
     TORCH_CHECK(
         atoms_per_expert >= 1 && atoms_per_expert <= 254,
@@ -82,6 +83,17 @@ inline void validate_canonical_unpack_geometry(
         label, ": atom_bytes (", atom_bytes, ") != expected (", expected_atom_bytes, ")");
     validate_w4a8_matrix_geometry(2 * I_local, I_local, hidden_size, n64_repack, b_w1, label);
     validate_w4a8_matrix_geometry(hidden_size, hidden_size, I_local, n64_repack, b_w2, label);
+    if (require_inplace_fit) {
+        const int64_t raw_atom_region = static_cast<int64_t>(atoms_per_expert) * atom_bytes;
+        TORCH_CHECK(
+            (b_w1 % 16) == 0 && (b_w2 % 16) == 0,
+            label, ": in-place canonical writeback requires 16-byte aligned b_w1 (", b_w1,
+            ") and b_w2 (", b_w2, ")");
+        TORCH_CHECK(
+            b_w1 + b_w2 == raw_atom_region,
+            label, ": in-place canonical writeback requires b_w1 + b_w2 (", b_w1 + b_w2,
+            ") == atoms_per_expert * atom_bytes (", raw_atom_region, ")");
+    }
 }
 
 __device__ __forceinline__ uint32_t load_canonical_w13_word(

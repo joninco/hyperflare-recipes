@@ -1003,6 +1003,7 @@ def test_canonical_w13_layout_enforcement_repack_flag_identity_and_close(tmp_pat
     flag_specs = [s for s in specs if s.payload_name == "shared/w4a8-repack-flag"]
     assert len(flag_specs) == 1
     fs = flag_specs[0]
+    assert Path(fs.source_path) == (tmp_path / "flag_shared" / "w4a8_repack_flag.bin").resolve()
     assert fs.record_count == 1 and fs.record_stride == 4 and fs.source_offset == 0
     assert len(fs.fields) == 1 and fs.fields[0].nbytes == 4 and fs.fields[0].destination_stride == 4
     dst_flag = torch.zeros((1,), dtype=torch.int32)
@@ -1509,5 +1510,139 @@ def test_n64_geometry_and_canonical_atom_count_validation(tmp_path: Path):
     with pytest.raises(ValueError, match="exceeds maximum supported count 254"):
         packer_255.ingest_layer(0, prep_255, device=torch.device("cpu"))
     packer_255.close()
+
+
+def _lazy_checkpoint_key_gloo_worker(
+    rank: int,
+    world_size: int,
+    rendezvous: str,
+    snap_dir_str: str,
+    kernel_cache_str: str,
+    extents_dir_str: str,
+    out_queue,
+) -> None:
+    import hashlib
+    import torch.distributed as dist
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    digest_calls = 0
+    orig_file_digest = hashlib.file_digest
+
+    def _counting_file_digest(fileobj, digest, *args, **kwargs):
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_file_digest(fileobj, digest, *args, **kwargs)
+
+    hashlib.file_digest = _counting_file_digest
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+        if rank == 0:
+            manifest = inspect_indexed_checkpoint(Path(snap_dir_str))
+        else:
+            # Peer rank intentionally receives an unreadable manifest path: if it tried
+            # to hash locally instead of receiving rank 0's broadcast, it would yield None.
+            manifest = SimpleNamespace(
+                snapshot=Path(snap_dir_str).parent / "missing_peer_snapshot",
+                shards=(SimpleNamespace(path="model.safetensors", header_sha256="peer"),),
+            )
+        # 1. Resident non-shared configure must perform zero shard reads on every rank.
+        res_att = TieredMoeAttachment.configure(
+            TieredMoeOffloadParameters(enabled=False, extents_dir=None),
+            model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+            intermediate_size=128, top_k=2, kernel_cache=Path(kernel_cache_str),
+            manifest=manifest, group=dist.group.WORLD, rank=rank, world_size=world_size,
+        )
+        reads_after_resident = digest_calls
+        # 2. Shared/offload configure must hash only on rank 0 and broadcast to peers.
+        off_att = TieredMoeAttachment.configure(
+            TieredMoeOffloadParameters(enabled=True, predictor_mode="none", extents_dir=extents_dir_str),
+            model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+            intermediate_size=128, top_k=2, kernel_cache=Path(kernel_cache_str),
+            manifest=manifest, group=dist.group.WORLD, rank=rank, world_size=world_size,
+        )
+        out_queue.put((
+            rank,
+            res_att.enabled,
+            res_att.shares_resident_slabs,
+            reads_after_resident,
+            digest_calls,
+            off_att.config.checkpoint_key if off_att.config is not None else None,
+        ))
+    finally:
+        hashlib.file_digest = orig_file_digest
+        dist.destroy_process_group()
+
+
+def test_checkpoint_key_lazy_for_resident_and_rank0_broadcast_for_tp(tmp_path: Path, monkeypatch):
+    """Resident non-shared exports read zero shard bytes; multi-rank offload hashes only on rank 0."""
+    import hashlib
+    import multiprocessing as mp
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    snap = tmp_path / "ckpt"
+    _write_minimal_safetensors(snap / "model.safetensors", {"w": bytes(range(64))})
+    manifest = inspect_indexed_checkpoint(snap)
+
+    calls = 0
+    orig_file_digest = hashlib.file_digest
+
+    def _counting_file_digest(fileobj, digest, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_file_digest(fileobj, digest, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "file_digest", _counting_file_digest)
+
+    # 1. Resident non-shared configure skips checkpoint hashing completely (0 file reads).
+    att_res = TieredMoeAttachment.configure(
+        TieredMoeOffloadParameters(enabled=False, extents_dir=None),
+        model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+        intermediate_size=128, top_k=2, kernel_cache=tmp_path / "kcache",
+        manifest=manifest,
+    )
+    assert not att_res.enabled and not att_res.shares_resident_slabs
+    assert calls == 0
+
+    # 2. Single-rank offload lazily computes sha256:... and sanitizes ':' in default extents_dir.
+    att_off = TieredMoeAttachment.configure(
+        TieredMoeOffloadParameters(enabled=True, predictor_mode="none"),
+        model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+        intermediate_size=128, top_k=2, kernel_cache=tmp_path / "kcache",
+        manifest=manifest,
+    )
+    assert calls == 1
+    assert att_off.config is not None
+    expected_key = att_off.config.checkpoint_key
+    assert expected_key is not None and expected_key.startswith("sha256:")
+    assert ":" not in att_off.config.extents_dir.name
+    assert expected_key.replace(":", "-") in att_off.config.extents_dir.name
+
+    # 3. Two-rank Gloo group hashes once on rank 0 and broadcasts the exact key to rank 1.
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue()
+    rendezvous = (tmp_path / "gloo_rendezvous").as_uri()
+    procs = [
+        ctx.Process(
+            target=_lazy_checkpoint_key_gloo_worker,
+            args=(
+                rank, 2, rendezvous, str(snap),
+                str(tmp_path / f"kcache_r{rank}"), str(tmp_path / "shared_ext"), out_q,
+            ),
+        )
+        for rank in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=60)
+        assert p.exitcode == 0, f"worker process exited with {p.exitcode}"
+
+    results = {}
+    for _ in range(2):
+        rank, res_en, res_share, reads_res, reads_total, key = out_q.get(timeout=10)
+        results[rank] = (res_en, res_share, reads_res, reads_total, key)
+
+    assert results[0] == (False, False, 0, 1, expected_key)
+    assert results[1] == (False, False, 0, 0, expected_key)
 
 

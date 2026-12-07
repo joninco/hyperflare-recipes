@@ -2103,7 +2103,7 @@ class TieredExpertExtentPacker:
                         "repack_flag must be a contiguous 1-element int32 tensor"
                     )
                 flag_bytes = struct.pack("<I", 1)
-                flag_path = self.extents_dir / "w4a8_repack_flag.bin"
+                flag_path = self.shared_base_dir / "w4a8_repack_flag.bin"
                 if not flag_path.exists() or flag_path.read_bytes() != flag_bytes:
                     _write_bytes_atomic(flag_path, flag_bytes)
                 specs.append(

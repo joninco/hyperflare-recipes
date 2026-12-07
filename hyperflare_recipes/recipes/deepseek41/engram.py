@@ -185,13 +185,13 @@ class Tables:
             offsets = [0] * 24
             first = 0
             shards = []
-            for bucket in range(buckets):
-                partition = EmbeddingHeadPartition.for_rank(
+            for bucket, partition in enumerate(
+                EmbeddingHeadPartition.lcm_buckets(
                     self.geometry.offsets[ordinal],
                     self.geometry.num_embeddings[ordinal],
-                    bucket,
                     buckets,
                 )
+            ):
                 for head in partition.heads:
                     offsets[head] = first + partition.row_mapping[head][2]
                 planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
