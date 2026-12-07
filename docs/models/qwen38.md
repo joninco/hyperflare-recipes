@@ -1,0 +1,91 @@
+# Qwen3.8 and Qwen4 recipes
+
+Covers `qwen38` (`Qwen3.8-Flash-Next`), `qwen4_35b` (`Qwen4-35B-A3B`), and
+`qwen38_dense` (`Qwen3.8-27B`). All three share `SamplingDefaults(temperature=1.0,
+top_p=0.95, top_k=20, min_p=0.0)` and vision support (`--image-concurrency`
+defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
+
+## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`)
+
+- **Checkpoints:** `qwen3.8-flash` -> `nvidia/Qwen3.8-Flash-Next-FP4-Local`
+  (95.3 GiB stored / 68.5 GiB device, TP1/2/4, 262,144-token context, 64-token
+  pages); `qwen4-35b-a3b` -> local `/data/models/Qwen4-35B-A3B-NVFP4` (32.6 GiB
+  stored / 21.9 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages).
+- **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
+  Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
+  deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
+  by default (sharing reader and row cache across local GPUs) or from host RAM
+  with `flare run --embedding-table-storage ram`. Each vision feature slot holds
+  16,384 BF16 vectors of width 2,560 (`80 MiB` per rank; `320 MiB` for 4 slots).
+- **Speculation:** Default MTP (5 drafts, packed 128-row target cap: 21 packed +
+  7 width-one graphs at concurrency 32). `--speculative-method dflash2` selects
+  `incoai/Qwen3.8-Flash-Next-DFlash2@a22a1744` (8-token block, up to 7 drafts,
+  taps averaged hyperconnection layers 5/15/25/35/45, five 2,048-token draft
+  rings); rejects `--mixed-prefill` and YaRN contexts `> 262,144`.
+  `--online-mxfp8` and `--draft-head-quantization nvfp4|mxfp8` require
+  `--speculative-method dflash2`; `--mtp-expert-quantization nvfp4` requires
+  `--speculative-method mtp`.
+- **Recipe-specific options (`Qwen38Parameters`):**
+  - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
+    incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
+    `dflash2`).
+  - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
+    decode/verification while keeping calibrated A4 prefill; requires SM120/SM121
+    and rank-local intermediate width divisible by 64 (TP1/2).
+  - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
+    scales on SM120/SM121 with shared per-rank scratch; incompatible with
+    `--enable-offload`.
+  - `--enable-offload` (`--offload-only`, `--offload-predictor`): exports a
+    unified fixed-residency + 3-tier MoE offload core on SM120/SM121.
+  - `--shard-hyperconnections`: partitions the 320-wide hyperconnection
+    bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
+    reduction, changing rounding vs replicated default; incompatible with
+    `--steering-sidecar`).
+  - `--steering-sidecar PATH`: removes up to two orthonormal directions from
+    attention outputs scaled per request by `core_parameters.steering_scale` in
+    `[0, 1]`.
+- **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
+  local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
+  `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":
+  262144` under `text_config.rope_parameters` (`mrope_interleaved: true`,
+  `mrope_section: [11, 11, 10]`, `rope_theta: 10000000`,
+  `partial_rotary_factor: 0.25`). YaRN frequencies are static across all prompt
+  lengths; planning rejects YaRN on SM103 and rejects DFlash2 above 262,144
+  tokens.
+- **RoCE overlap note:** Single-host PCIe paths overlap QSA index
+  projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
+  run group-split sharded QSA serially on the single captured stream.
+- **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
+  TP4 and `qwen4-35b-a3b` RoCE sharded QSA remain open in
+  [docs/TODO.txt](../TODO.txt).
+
+## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
+
+- **Checkpoints (TP1, 262,144-token context, 128-token pages):**
+  - `qwen3.8-27b`: `nvidia/Qwen3.8-27B-NVFP4` (20.4 GiB stored / 22.4 GiB
+    device) — tensor-scaled FP8 attention, NVFP4 MLP and vocabulary head.
+  - `qwen3.8-27b-qad`: `local-inference-lab/Qwen3.8-27B-NVFP4-QAD` (23.8 GiB
+    stored / 25.9 GiB device) — NVFP4 MLPs, MXFP8 GDN projections, BF16
+    attention/vocabulary head, FP32 norms. `--online-mxfp8` converts eligible
+    BF16 target/DFlash2 projections; `--draft-head-quantization nvfp4|mxfp8`
+    builds a separate proposal head while retaining the BF16 target head.
+- **Speculation (`incoai/Qwen3.8-27B-DFlash2`):** BF16 draft tapping target
+  layers 5/19/33/47/61 before final norm, sharing target embedding/head;
+  defaults to 7 drafts (max 15 via `--mtp-draft-tokens`), 128 physical target
+  rows, 64-graph budget, and five 2,048-token FP8 draft KV rings per
+  continuation. Supports `ignition bench qwen3.8-27b` (and `--prefill`),
+  opt-in `--packed-prefill` (with or without DFlash2), and opt-in width-1
+  `--mixed-prefill` (text or vision; requires `--no-mtp` because DFlash2 needs
+  separate prefill and verification graphs).
+- **Vision & 32 GiB GPU budgeting:** Captures 256/1,024/4,096/16,384-patch
+  graphs into `160 MiB`/slot BF16 feature buffers (image token `248056`;
+  3-axis `[11, 11, 10]` interleaved mRoPE offsets stored in continuation rows).
+  The default 4-slot DFlash2 image plan exceeds 31 GiB free on a 32 GiB RTX 5090;
+  use `--image-concurrency 1 --max-concurrency 4 --prefill-chunk-size 2048` on
+  32 GiB GPUs, or `--language-model-only` for text-only cores (no image
+  frontend or 3-axis positions; rejected with `--image-concurrency` or on
+  `ignition bench`).
+- **Qualification:** `qwen3.8-27b` image + DFlash2 export and serving are
+  qualified on GB10 (SM121) and RTX 5090 (SM120, 1 image slot / concurrency 4 /
+  chunk 2048). `qwen3.8-27b-qad` image qualification and biased BF16 vision
+  projections on SM103 are tracked in [docs/TODO.txt](../TODO.txt).

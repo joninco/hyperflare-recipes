@@ -1,0 +1,94 @@
+# Inkling 2 recipes
+
+Covers `inkling2` (`Inkling-2-Small-NVFP4`), `inkling2_mini` (`Inkling-2-Mini`
+and `TML-d24-varloop-research`), and `inkling2_parallax`
+(`Inkling-2-Small-NVFP4-CSF` single-GPU SM103 Parallax). All three use native
+TMLv0 prompt encoding/parsing (default reasoning effort `0.9`),
+`SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)`, 1,048,576-token
+context, vision support, and bundled DSpark drafting (7 drafts default).
+
+## `inkling2` (`inkling-2-small-nvfp4`)
+
+- **Checkpoint and topology:** Local `/data/models/Inkling-2-Small-NVFP4`
+  (320.7 GiB stored / device, bundled `mtp.safetensors`, 128-token pages) on
+  4× SM120 single-host or 4× SM121 multi-host RoCE (one rank/host; cross-host
+  RoCEnante reductions round partial sums to BF16 vs FP32 on single-host).
+  Target NVFP4 experts use A4 prefill and A16 decode/verification; DSpark uses
+  MXFP8 FFNs and BF16 attention/recurrent state. Vision uses padded 20-pixel
+  patches with 2×2 merge (4 images/request, 4 concurrent image slots).
+- **Optional flags (`Inkling2Parameters`):** `--packed-prefill` (text-only
+  packed `TERMINAL_PREFILL` shapes, disabling vision and row-sharding on packed
+  shapes), `--expert-scale-compression csf`
+  (saves ~3.58 GiB/rank estimated at TP4 with two shared scale scratch buffers),
+  `--online-mxfp8` (`--online-mxfp8-scope all|with-vocabulary-head`, target
+  projections only), `--draft-head-quantization nvfp4|mxfp8`,
+  `--draft-body-quantization mxfp8`, `--markov-head-quantization nvfp4|mxfp8|fp8`,
+  and `--row-shard-prefill` (multi-host TP4 RoCE prefill chunks `>= 2,048`
+  tokens). These optional flags have unit and SM120 CUDA parity checks; full
+  exported-core throughput/accuracy qualification is tracked in
+  [docs/TODO.txt](../TODO.txt).
+- **DGX Spark disk and memory notes:** Rank 0 stores the full ~327 GiB core;
+  each peer needs ~81 GiB for prepared payloads plus ~81 GiB for its received
+  serving rank slice (drop page cache before export/serving so file cache does
+  not exhaust unified DRAM). At concurrency 32 / 8,192-token chunks on 4× GB10
+  (`121 GiB`/host), native loading takes ~90.2 GiB/rank: `--memory-limit=-0G`
+  yields 16.5 GiB KV cache (106 snapshots), while the default 4 GiB reserve
+  yields 12.4 GiB KV cache (78 snapshots).
+- **Qualification:** Qualified at default reasoning effort on 4× RTX PRO 6000
+  Blackwell SM120 (concurrency 8, chunk 4096, 1M-token context check) and on
+  4× GB10 SM121 switched RoCE (concurrency 32, chunk 8192). Effort-zero output,
+  long-context/large-vision numerics, single-host SM120 at concurrency 32,
+  `--roce-ring`/`--roce-chain`, and BF16-vs-FP32 cross-host reduction parity
+  remain open in [docs/TODO.txt](../TODO.txt).
+
+## `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`)
+
+- **Checkpoints (TP1 SM120/SM121, 128-token pages, default concurrency 8 /
+  chunk 8192 / 64 packed target rows):**
+  - `inkling-2-mini`: `thinkingmachines/Inkling-2-Mini@ed40e7da` (18.2 GiB
+    stored / 18.9 GiB device).
+  - `tml-d24-varloop-research`: `thinkingmachines/TML-d24-varloop-research@657b53ba`
+    (same looped geometry/vision/DSpark with `loop_config.is_varloop: true`).
+- **Architecture:** 24 stored layers where layers 6–17 execute 3 times (48
+  layer visits, each with separate KV and short-conv histories preserved across
+  prefix restore), reading per-layer NVFP4/MXFP8 formats from
+  `hf_quant_config.json`. Layers 0–19 use NVFP4 with four-or-six activation
+  quantization; layers 20–23 use MXFP8 with upward-rounded UE8M0 block scales
+  (prepared Triton expert kernels). Cross-pass routing/message-gating,
+  sliding-window KV rings, and attention-residual mixture normalization run as
+  fused Triton kernels. DSpark (3 BF16 layers) taps unfolded visits 5/23/41 and
+  final norm (`--speculative-method dflash2` also supported).
+- **Optional flags:** `--packed-prefill` (text-only packed `TERMINAL_PREFILL`
+  shapes), `--draft-head-quantization`, `--draft-body-quantization`,
+  `--markov-head-quantization`, `--online-mxfp8` (`all` or
+  `with-vocabulary-head`, converting DFlash2 body under `dflash2` without
+  touching DSpark), `--expert-scale-compression`. Matched throughput/accuracy
+  qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
+  `--markov-head-quantization fp8` is tracked in [docs/TODO.txt](../TODO.txt).
+- **Qualification and harnesses:** `inkling-2-mini` is qualified on GB10 (SM121)
+  and RTX PRO 6000 Blackwell (SM120) across plain, fixed-draft, and adaptive
+  serving, multi-image/branch-restore tests, and vLLM logit/expert/vision parity;
+  `tml-d24-varloop-research` is qualified on SM120 only (untested on GB10).
+  Generate vLLM reference fixtures with `qualify/inkling2_mini_reference.py` and
+  `qualify/inkling2_mini_vision_reference.py`, compare logits with
+  `qualify/inkling2_mini_logits.py`, benchmark expert kernels with
+  `scripts/benchmark_inkling2_mini_experts.py --snapshot PATH`, and run suites:
+
+```sh
+FLARE_RUN_CUDA_TESTS=1 FLARE_INKLING2_MINI_SNAPSHOT=/path/to/Inkling-2-Mini \
+  FLARE_INKLING2_MINI_REFERENCE=/tmp/mini-experts-reference.safetensors \
+  .venv/bin/python -m pytest tests/recipes/test_inkling2_mini.py tests/recipes/test_inkling2_kernels_cuda.py -q
+FLARE_INKLING2_MINI_TEST_URL=http://127.0.0.1:8000 FLARE_INKLING2_MINI_TEST_DRAFTS=7 \
+  .venv/bin/python -m pytest tests/server/test_inkling2_mini.py -q
+```
+
+## `inkling2_parallax` (`inkling-2-small-parallax`)
+
+Single-GPU GB300 SM103 + Grace Parallax recipe (`world_size=1`, local
+`/data/checkpoints/Inkling-2-Small-NVFP4-CSF`, 488.9 GiB stored / 213.5 GiB
+device, 64-token pages, concurrency 32, 8,192-token prefill chunks,
+`autotune_effort="off"`, `compiled_forwards=False`, 7 drafts with 256-row packed
+target cap and 32-graph budget, defaulting to `--draft-head-quantization mxfp8`
+and `--markov-head-quantization nvfp4`). Stages routed experts dynamically
+between Grace host memory and GPU HBM (`hbm_active_slots=232`, `spare_slots=2`,
+selective prefill staging).

@@ -2,7 +2,8 @@
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
     violates exact-output prompts; a long-prefix lookup also intermittently
     reaches its 1024-token output limit. The TML prompt matches tml-renderers 0.4.1.
-    Preserve the failing zero-effort cases in tests/server/test_inkling2.py.
+    Preserve the failing zero-effort cases in tests/server/test_inkling2.py in
+    NVIDIA/hyperflare-inference.
 
 [ ] Qualify Inkling 2 numerical agreement at long contexts and on fully
     populated large vision graphs. Canonical vision comparisons cover at most
@@ -11,7 +12,7 @@
 [ ] Compare Inkling 2 output across four DGX Sparks, where cross-host hidden
     reductions round partial sums to BF16, against single-host FP32 reductions.
     Also run the unverified Inkling 2 combinations: effort-zero cases of
-    tests/server/test_inkling2.py on Sparks, single-host SM120 preparation
+    tests/server/test_inkling2.py (in NVIDIA/hyperflare-inference) on Sparks, single-host SM120 preparation
     after the multi-host changes and at 32 concurrent requests, and --roce-ring
     and --roce-chain routing. Planning at 32 requests and 8192-token chunks
     predicts 22.9 GiB of KV pages per rank where native loading allocates
@@ -64,7 +65,7 @@
     TP4 with 16 concurrent requests on DGX Spark: KDA layers 29, 40, and 44
     produce NaN outputs. Validate the page-table-extent sparse indexer on Spark
     in the same run; it is validated on SM120 only. Drive the workload with
-    scripts/repro_glm_batched_speculation.py.
+    scripts/repro_glm_batched_speculation.py in NVIDIA/hyperflare-inference.
 
 [ ] Qualify capacity-blocked host restores and demand recency for individual checkpoints
     through exported Kimi K3.1 cores under concurrent long prompts, immediate
@@ -82,7 +83,7 @@
     Step, Muse, and MiMo from graph-buffer pools, then validate complete exports.
     Exercise native text/image transitions, speculative rollback, and full graph
     catalogs with tensor parallelism. Measure fixed memory and KV capacity. See
-    performance-work.md#cross-model-scratch-planning.
+    NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
 
 [ ] Fix Int32 partial-output address overflow in FlashInfer dense MLA split
     stores for Kimi prefill4096; use element offsets that cover the allocated
@@ -152,7 +153,7 @@
     across Qwen, GLM, DeepSeek V4, MiMo, Step, and Nemotron. Measure
     fixed memory and KV capacity with full catalogs and tensor parallelism;
     exercise alternating text/image graphs, proposal/verification, and rollback.
-    See performance-work.md#cross-model-scratch-planning.
+    See NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
 
 [ ] Validate cooperative Inductor reductions in full vision-enabled exports of
     kimi-k3-mxfp4-csf, step5-preview-nvfp4, mimo-v2.6-pro-mopd, glm-5.3-flash,
@@ -161,7 +162,7 @@
     single rank and TP2 and a full Qwen3.8 export are validated. Nemotron
     compiles its complete catalog and replays RADIO at 1024 patches; other
     vision capacities need native checks. The other listed full-model
-    vision paths are untested. See model-preparation.md#environment-setup.
+    vision paths are untested. See NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
 [ ] Investigate Qwen Flash Next vision's canonical-reference accuracy failure
     with Qwen3.8-Flash-Next-NVFP4-MXFP8-CSF-QAD: relative L2 0.09977 exceeds
@@ -183,12 +184,6 @@
 [ ] Measure DeepSeek V4's sharded Markov projection against replicated weights;
     DeepSeek V4.1 uses replication to remove per-draft vocabulary gathers.
 
-[ ] Account for useful prompt tokens when estimating prefill graph duration.
-    On Kimi K3.1 Pro TP16, a 128-token tail on the 3,584-token graph takes
-    1.51 s. Helios uses that estimate for a full 3,584-token chunk that takes
-    7.81 s and displaces a 4,096-token graph taking 1.76 s. Exercise both
-    loads on the same graph when validating cost updates and selection.
-
 [ ] Validate embedding readiness timestamps in full Qwen3.8 PLE serving and
     cross-node RoCEnante TP cores for Qwen3.8 and DeepSeek V4.1.
 
@@ -197,7 +192,8 @@
 
 [ ] Investigate DeepSeek V4.1 grouped MoE CSF plan selection with representative
     routes: compare inline reconstruction and separate expansion in complete
-    graphs before adding a preparation override. See performance-work.md.
+    graphs before adding a preparation override. See
+    NVIDIA/hyperflare-inference/docs/performance-work.md.
 
 [ ] Qualify the two-SM routed-expert reservation in DeepSeek V4.1
     row-sharded PCIe DMA prefill. Export matching TP4 PCIe SM120 cores
@@ -215,7 +211,8 @@
     test preparation can restore program keys for the preceding library.
 
 [ ] Investigate Nemotron repeated-image prefix reuse in
-    tests/server/test_nemotron.py::test_image_cache_identity: native serving of
+    tests/server/test_nemotron.py::test_image_cache_identity (in
+    NVIDIA/hyperflare-inference): native serving of
     NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB reports 281 cached tokens for a repeated
     287-token prompt; image answers and token identity assertions pass.
 
@@ -234,7 +231,7 @@
 
 [ ] Compare Kimi K3.1 output-sharded latent prefill and staged history gathers
     against selected-record prefill. Validate dynamic KV peer mappings through
-    fresh core export and native loading. See model-preparation.md.
+    fresh core export and native loading. See docs/models/kimi.md.
 
 [ ] Diagnose the TP16 eager-versus-compiled serial output mismatch in
     tests/recipes/test_kimi31_query_overlap_tp16_cuda.py at 8192-token history.
@@ -244,14 +241,14 @@
 [ ] Add a shared check that zeroes every export-disposable range before
     replaying each captured graph, and run it for every recipe's graph catalog.
     tests/recipes/test_glm53_indexer_cuda.py does this for one operator. See
-    preparation-development.md.
+    NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
 [ ] Measure the compact GDN recurrence's capacity and write-traffic savings in
     complete speculative rounds against full checkpoint columns. See
-    mtp-design.md.
+    NVIDIA/hyperflare-inference/docs/mtp-design.md.
 
 [ ] Qualify Qwen3.8 Flash at TP4 end to end: export and native serving through
-    flare run. See model-preparation.md.
+    flare run. See docs/models/qwen38.md.
 
 [ ] Qualify device-gated vocabulary-parallel proposal steps in native
     DeepSeek V4.1 exports. Replay transitions from zero drafts to full
@@ -273,11 +270,11 @@
 
 [ ] Correct the QSA tuning label in hyperflare_recipes/recipes/qwen38/tuning.py, which
     reads "fixed attention_splits=16" while the QSA declaration uses the
-    library's default partition policy (core-design.md).
+    library's default partition policy (docs/model-development.md).
 
 [ ] Qualify GLM full-model numerical acceptance for its sparse-selection and
     atomic-reduction paths: component bounds on matched operands and measured
-    repeatability. See core-design.md.
+    repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
 [ ] Qualify glm-5.3-flash-nvfp4 at TP1 and TP2 and on SM103 and SM121; only TP4 on
     SM120 has been qualified. Run the CUDA-gated tests (FLARE_RUN_CUDA_TESTS=1) in
@@ -285,10 +282,7 @@
     test_glm53_nvidia_weights.py, test_glm53_moe_overlap.py and
     test_glm53_vision.py, and tests/components/test_weight_formats_cuda.py, then
     export, serve, run image requests and compare first-token log probabilities
-    with a reference. At TP1 and TP2 the loader allocates 453 MB and 226 MB of
-    compressed-scale scratch (allocate_expert_scale_scratch) that this checkpoint,
-    which stores plain scales, never reads; skip it when no layer is declared with
-    compressed scales. Close when each configuration exports with every warmup and
+    with a reference. Close when each configuration exports with every warmup and
     capture and passes those checks.
 
 [ ] Explain why GIF and JPEG colour answers of glm-5.3-flash-nvfp4 at TP4 are less
@@ -303,46 +297,19 @@
     an identified cause restores vLLM's accuracy and run-to-run repeatability on
     these images.
 
-[ ] Repair the CUDA test cases that fail on upstream main and with this series:
+[ ] Repair remaining failing GLM-5.3 CUDA test cases:
     test_glm_mla_checkpoint_native_replay[4-decode-1-True] fails
     runs_concurrently (the TP4 one-row decode graph shows no overlap of the query
-    chain and the indexer; cause unknown);
-    test_cp_prefill_query_reuse_matches_separate_values_across_slices[2] calls
-    PreparedGlmMLA.attend_gathered_context with its old signature; the two
+    chain and the indexer; cause unknown) and fails in PreparedGlmMLA.__init__
+    on the calibrated snapshot where q_b_proj is a plain tensor; the two
     test_native_mxfp8_dense_graph cases raise KernelResolutionFrozenError; and
     six test_actual_dense_and_attention_shards cases with NVIDIA's snapshot read
     .weight of grouped projections, which have none. Close when they pass.
-
-[ ] Resolve the CUDA illegal memory access of the GLM MLA replay tests with
-    cuBLAS 13.4.1.3, which uv.lock pins. After test_autotuned_shared_routed_graph
-    [2-True-False-False-1] and the replay cases [1-decode-2-True],
-    [1-decode-1-False], [1-decode-2-False], [1-prefill-65-True] and
-    [2-decode-1-True] in one process, [2-decode-2-True] raises
-    CUBLAS_STATUS_INTERNAL_ERROR in cublasGemmStridedBatchedEx, called by torch.bmm
-    in _bmm_out (hyperflare_recipes/components/linear.py), and the CUDA error then persists
-    in the process. Upstream main fails the same sequence with NVIDIA's snapshot
-    and the locked cuBLAS, and passes it with cuBLAS 13.6.1.10. Close when the
-    locked cuBLAS passes this sequence, or the operand layout that triggers the
-    error is found.
-
-[ ] Explain the one TP4 preparation failure of glm-5.3-flash-nvfp4 at warmup 44
-    with cuBLAS 13.4.1.3, which the lock file pins. Six later preparation runs
-    with 13.4.1.3 passed every warmup, one of them at default tuning, and no
-    operand layout of the failing batched matrix multiplication was found
-    unusual. The failing call, torch.bmm in _bmm_out, is the call that fails in
-    the MLA replay sequence above with 13.4.1.3; whether it is the same defect
-    is not established. Close when the cause of both failures is found, or when
-    the locked cuBLAS no longer fails either.
 
 [ ] Run multi-rank host offload acceptance for Qwen TP2, GLM TP4, and DeepSeek
     TP4 with Engram tables in disk mode, using qualify/host_cache.py. Close
     when every rank shows identical results and transfer byte counts match the
     cache geometry.
-
-[ ] Repair runtime collective-policy fixtures in tests/cli/test_planning.py.
-    test_every_recipe_passes_collective_policy_to_preparation rewrites a TP4
-    ladder to DeepSeek V4.1 TP3 or Muse Spark TP8; b12x rejects those gather
-    and word-exchange candidates before the preparation handoff is tested.
 
 [ ] Run tests/frontend/test_muse_spark.py against the Muse Spark checkpoint. Its
     expected token IDs for request text that spells added tokens (`<|eot|>`,
@@ -363,26 +330,13 @@
 [ ] Qualify the GLM-5.3 prefill context transport race at TP2, on GPUs behind
     PCIe switches or in host-bridge arrangements other than the qualified host's,
     on SM121, and by loading a core exported before the race existed.
-    docs/model-preparation.md lists the qualified cell. Close when each of these
+    docs/models/glm53.md lists the qualified cell. Close when each of these
     configurations passes on hardware and the document lists it.
 
 [ ] Qualify GLM-5.3 windowed context packing and gathering over RoCE.
     The PCIe byte gather admits only DCP2 and DCP4. Close when a two-host
     GLM-5.3 export and prefill replay pass, with the result stated in
-    docs/multi-host.md.
-
-[ ] Fix test_glm_mla_checkpoint_native_replay, which fails in all 18 cases with
-    the NVIDIA GLM-5.3 Flash snapshot, at TP1, TP2 and TP4, on the base commit and
-    with the prefill context transport race. The failure is a defect in the test:
-    PreparedGlmMLA.forward never writes scratch.attended, so the test compares an
-    all-zero tensor with the recomputed attention output. Serving numerics are
-    unaffected, because the graph's attention output equals the recompute bit for
-    bit and the later stages (expanded, output) match. The test fix, which skips
-    the attended comparison, is proposed separately. With the calibrated snapshot
-    the test fails earlier, in PreparedGlmMLA.__init__, where q_b_proj is a plain
-    tensor. The TP4 overlap decode case also fails runs_concurrently, and its cause
-    is not found. Close when the test passes in every case or each remaining
-    failure has a stated cause.
+    NVIDIA/hyperflare-inference/docs/multi-host.md.
 
 [ ] Qualify Qwen3.8 27B QAD (`qwen3.8-27b-qad`) image input. The checkpoint
     shares the `qwen38_dense` recipe and defaults to four image slots, but only
