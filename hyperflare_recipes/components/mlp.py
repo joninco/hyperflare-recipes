@@ -124,30 +124,26 @@ class PreparedMLP:
             self.gate_up = self.intermediate = self.output = None
         return self
 
+    def from_gate_up(self, gate_up, *, residual=None):
+        """Apply SwiGLU and the down projection to the rank's projected gate and up channels."""
+        if self.fused_swiglu_down is not None:
+            return self.fused_swiglu_down(gate_up, residual=residual)
+        intermediate = self.intermediate
+        if self._functional_layout is not None:
+            _, _, _, shape, stride, dtype, _, _, _ = self._functional_layout
+            intermediate = torch.empty_strided(shape, stride, dtype=dtype, device=gate_up.device)
+        hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
+                                  round_silu=self.round_silu, out=intermediate,
+                                  plan=self.activation_plan)
+        result = self.down_projection(intermediate)
+        return result if residual is None else result + residual
+
     def __call__(self, source, *, encoded_bases=None, residual=None):
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
-        if self.fused_swiglu_down is not None:
-            if self._functional_layout is not None:
-                gate_up = self.up_projection(source, **up_kwargs)
-                return self.fused_swiglu_down(gate_up, residual=residual)
-            self.up_projection(source, **up_kwargs)
-            return self.fused_swiglu_down(self.gate_up, residual=residual)
         if self._functional_layout is not None:
-            _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
-            gate_up = self.up_projection(source, **up_kwargs)
-            intermediate = torch.empty_strided(intermediate_shape, intermediate_stride, dtype=intermediate_dtype,
-                                               device=source.device)
-            hyperconnection.run_swiglu(gate_up, limit=self.swiglu_limit,
-                                      round_silu=self.round_silu, out=intermediate,
-                                      plan=self.activation_plan)
-            result = self.down_projection(intermediate)
-            return result if residual is None else result + residual
+            return self.from_gate_up(self.up_projection(source, **up_kwargs), residual=residual)
         self.up_projection(source, **up_kwargs)
-        hyperconnection.run_swiglu(self.gate_up, limit=self.swiglu_limit,
-                                  round_silu=self.round_silu, out=self.intermediate,
-                                  plan=self.activation_plan)
-        result = self.down_projection(self.intermediate)
-        return result if residual is None else result + residual
+        return self.from_gate_up(self.gate_up, residual=residual)
 
 
 class PreparedUngatedMLP:

@@ -183,6 +183,14 @@ class BatchedUnquantizedProjection:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         rhs = self.weight if weight is None else (weight if self.major == "n" else weight.transpose(1, 2))
+        batch, rows, width = source.shape
+        batch_stride, row_stride, inner_stride = source.stride()
+        matrix_span = (rows - 1) * row_stride + width
+        # SM120 cuBLASLt can read past the allocation when rows from different matrices interleave.
+        if inner_stride != 1 or (
+            rows > 1 and (row_stride < width or (batch > 1 and batch_stride < matrix_span))
+        ):
+            source = source.clone(memory_format=torch.contiguous_format)
         _bmm_out(source, rhs, output)
         return output
 

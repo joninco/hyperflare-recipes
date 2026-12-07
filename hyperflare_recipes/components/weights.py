@@ -1200,15 +1200,16 @@ class DirectWeightLoader:
         intermediate_range=None, swiglu_limit=None, swiglu_clamp_after_silu=False,
         scale_compression=None, scale_scratch=None, expert_ids=None,
     ):
-        """Quantize stacked BF16 expert shards once for NVFP4 W4A16 execution.
+        """Quantize BF16 expert shards once for NVFP4 W4A16 execution.
 
-        Supports both separate ``{up,gate,down}_proj.weight`` and fused
-        ``gate_up_proj`` (``[E, 2*I, H]`` with ``[gate, up]``) + ``down_proj``
-        (``[E, H, I]``) layouts. Gate and up share one global scale per expert
-        shard; down has its own. Staging holds one expert. Zero intermediate
-        channels align packed W4A16 tiles without changing the live channels or
-        their TP partition. CSF compression requires two caller-owned scale
-        expansion buffers.
+        Supports stacked ``{up,gate,down}_proj.weight``, per-expert
+        ``<expert>.{up,gate,down}_proj.weight``, and fused ``gate_up_proj``
+        (``[E, 2*I, H]`` with ``[gate, up]``) + ``down_proj`` (``[E, H, I]``)
+        layouts. Gate and up share one global scale per expert shard; down has
+        its own. Staging holds one expert. Zero intermediate channels align
+        packed W4A16 tiles without changing the live channels or their TP
+        partition. CSF compression requires two caller-owned scale expansion
+        buffers.
         """
         import torch
         from flashinfer import fp4_quantize
@@ -1221,6 +1222,7 @@ class DirectWeightLoader:
         fused_gu_name = f"{prefix}.gate_up_proj"
         fused_down_name = f"{prefix}.down_proj"
         fused = fused_gu_name in self._sources and fused_down_name in self._sources
+        per_expert = False
         sources = {}
         if fused:
             gu = self._sources[fused_gu_name]
@@ -1232,12 +1234,23 @@ class DirectWeightLoader:
             sources["gate_up"] = gu
             sources["down"] = dn
         else:
+            stacked = f"{prefix}.up_proj.weight" in self._sources
+            per_expert = not stacked
             for projection in ("up", "gate", "down"):
-                name = f"{prefix}.{projection}_proj.weight"
-                source = self._sources[name]
-                shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
-                         else (num_experts, intermediate_size, hidden_size))
-                if source.dtype != torch.bfloat16 or source.shape != shape:
+                shape = ((hidden_size, intermediate_size) if projection == "down"
+                         else (intermediate_size, hidden_size))
+                if stacked:
+                    name = f"{prefix}.{projection}_proj.weight"
+                    source = self._sources[name]
+                    valid = source.dtype == torch.bfloat16 and tuple(source.shape) == (num_experts, *shape)
+                else:
+                    name = f"{prefix}.<expert>.{projection}_proj.weight"
+                    source = {expert: self._sources[f"{prefix}.{expert}.{projection}_proj.weight"] for expert in ids}
+                    valid = bool(source) and all(
+                        tensor.dtype == torch.bfloat16 and tuple(tensor.shape) == shape
+                        for tensor in source.values()
+                    )
+                if not valid:
                     raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
                 sources[projection] = source
         if hidden_size % 128:
@@ -1270,10 +1283,15 @@ class DirectWeightLoader:
                 # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
                 self._copy(up_gate[:local], sources["gate_up"][expert, intermediate_size + first:intermediate_size + last])
                 self._copy(up_gate[padded:padded + local], sources["gate_up"][expert, first:last])
+                self._copy(down_stage, sources["down"][expert, :, first:last])
+            elif per_expert:
+                self._copy(up_gate[:local], sources["up"][expert][first:last])
+                self._copy(up_gate[padded:padded + local], sources["gate"][expert][first:last])
+                self._copy(down_stage, sources["down"][expert][:, first:last])
             else:
                 self._copy(up_gate[:local], sources["up"][expert, first:last])
                 self._copy(up_gate[padded:padded + local], sources["gate"][expert, first:last])
-            self._copy(down_stage, sources["down"][expert, :, first:last])
+                self._copy(down_stage, sources["down"][expert, :, first:last])
             self._session.flush()
             down[:, :local].copy_(down_stage)
             for source, values, scales, gains in ((up_gate, w13, s13, g13), (down, w2, s2, g2)):
@@ -1952,11 +1970,22 @@ class DirectWeightLoader:
                     if encoding == "csf_32x2_v1" else (f"{quantization}_csf_fixed", f"{quantization}_csf_exceptions"))
         components = [tuple(self._sources[f"{prefix}.{suffix}"] for suffix in suffixes) for prefix in prefixes]
         copy = self._session
-        if encoding == "csf" and quantization == "mxfp4":
+        if encoding == "csf" and components[0][0].ndim == 1:
             from types import SimpleNamespace
+            from ignition.preparation import csf_checkpoint
 
-            # Lossless MXFP4 checkpoints store each slab stream flat; this view changes only metadata.
-            components = [(fixed.reshape(rows // 16, 16 * (1 + (columns + 7) // 8)), exceptions)
+            # Lossless containers store each slab stream flat. This view changes only metadata.
+            formats = getattr(csf_checkpoint, "FORMATS", None)
+            if formats is not None:
+                container = next(entry for entry in formats.values() if entry.quantization == quantization)
+                slab_bytes = container.slab_bytes(columns)
+            elif quantization == "mxfp4":
+                slab_bytes = 16 * (1 + (columns + 7) // 8)
+            elif quantization == "nvfp4":
+                slab_bytes = 16 * (1 + (columns * 4 + 7) // 8)
+            else:
+                raise ValueError(f"unsupported CSF quantization: {quantization}")
+            components = [(fixed.reshape(rows // 16, slab_bytes), exceptions)
                           for fixed, exceptions in components]
             # Direct transfers validate the original checkpoint geometry. Only the destination
             # needs the slab shape; source byte streams remain whole, unmodified flat tensors.
@@ -1968,6 +1997,42 @@ class DirectWeightLoader:
         for tensor in (*result.components, result.starts):
             record_numeric_tensor(tensor)
         return result
+
+
+def nvfp4_expert_scale_vectors(sources, prefixes):
+    """Collect each NVFP4 expert's global weight scales and reciprocal activation scales.
+
+    Returns the up/gate and down weight multipliers followed by the up/gate and
+    down activation reciprocals, one CPU FP32 element per expert prefix. Up and
+    gate share one packed weight, so their global weight scales must be equal.
+    Both projections read the same input tensor, so taking the larger activation
+    scale avoids block-scale saturation while canceling exactly in dequantization.
+    """
+    import torch
+
+    w13, w2, a1, a2 = [], [], [], []
+    for prefix in prefixes:
+        values = {}
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            for suffix in ("weight_scale_2", "input_scale"):
+                name = f"{prefix}.{projection}.{suffix}"
+                value = sources[name]
+                if (value.device.type != "cpu" or value.dtype != torch.float32 or value.numel() != 1
+                        or not bool((torch.isfinite(value) & (value > 0)).all())):
+                    raise ValueError(f"{name}: expected a finite positive FP32 scalar")
+                values[projection, suffix] = value.item()
+        if values["gate_proj", "weight_scale_2"] != values["up_proj", "weight_scale_2"]:
+            raise ValueError(f"{prefix}: gate/up weight global scales differ")
+        w13.append(values["up_proj", "weight_scale_2"])
+        w2.append(values["down_proj", "weight_scale_2"])
+        a1.append(max(values["gate_proj", "input_scale"], values["up_proj", "input_scale"]))
+        a2.append(values["down_proj", "input_scale"])
+    a1_reciprocal = torch.tensor(a1, dtype=torch.float32).reciprocal()
+    a2_reciprocal = torch.tensor(a2, dtype=torch.float32).reciprocal()
+    if not bool(torch.isfinite(a1_reciprocal).all() and torch.isfinite(a2_reciprocal).all()):
+        raise ValueError("expert activation reciprocal scales must remain finite in float32")
+    return (torch.tensor(w13, dtype=torch.float32), torch.tensor(w2, dtype=torch.float32),
+            a1_reciprocal, a2_reciprocal)
 
 
 def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack):
