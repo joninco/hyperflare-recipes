@@ -122,15 +122,14 @@ class DraftWeights:
     @classmethod
     def load(cls, snapshot, config, device, shard, *, target_head, progress=None,
              draft_head_quantization=None, markov_head_quantization=None,
-             draft_body_quantization=None, online_mxfp8=False):
+             draft_body_quantization=None):
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark draft head quantization: {draft_head_quantization!r}")
         if markov_head_quantization not in (None, "nvfp4", "mxfp8", "fp8"):
             raise ValueError(f"unsupported DSpark Markov head quantization: {markov_head_quantization!r}")
         if draft_body_quantization not in (None, "mxfp8"):
             raise ValueError(f"unsupported DSpark draft body quantization: {draft_body_quantization!r}")
-        quantize_attention = bool(online_mxfp8) or draft_body_quantization == "mxfp8"
-        quantize_mlp = draft_body_quantization == "mxfp8"
+        quantize_body = draft_body_quantization == "mxfp8"
         snapshot = Path(snapshot)
         sidecar, tensors = _read_header(snapshot / "mtp.safetensors", "mtp.safetensors")
         manifest = DraftCheckpoint(snapshot, tensors, (sidecar,))
@@ -159,18 +158,18 @@ class DraftWeights:
                 attention = prefix + ".self_attn."
                 qkv = maybe_mxfp8(
                     loader.load_linear_group(tuple(attention + role + "_proj" for role in ("q", "k", "v")),
-                        row_ranges=(q_rows, kv_rows, kv_rows), temporary=quantize_attention),
-                    quantize_attention,
+                        row_ranges=(q_rows, kv_rows, kv_rows), temporary=quantize_body),
+                    quantize_body,
                 )
                 context = loader.load_linear_group(tuple(attention + role + "_proj_ctx" for role in ("k", "v")),
                     row_ranges=(kv_rows, kv_rows))
                 output = maybe_mxfp8(
-                    loader.load_linear(attention + "o_proj", columns=q_rows, temporary=quantize_attention),
-                    quantize_attention,
+                    loader.load_linear(attention + "o_proj", columns=q_rows, temporary=quantize_body),
+                    quantize_body,
                 )
                 gate_up_name = prefix + ".mlp.gate_proj"
                 mlp_is_bf16 = gate_up_name not in loader.quantization
-                q_mlp = quantize_mlp and mlp_is_bf16
+                q_mlp = quantize_body and mlp_is_bf16
                 mlp = MLPWeights(
                     maybe_mxfp8(
                         loader.load_linear_group(tuple(prefix + ".mlp." + role + "_proj" for role in ("gate", "up")),
@@ -212,9 +211,9 @@ class DraftWeights:
             hidden_weight = state[:, 2 * rank:2 * rank + hidden].contiguous()
             context_weight = state[:, 2 * rank + hidden:].contiguous()
             hidden_weight = (quantize_bf16_linear_as_mxfp8(hidden_weight)
-                             if quantize_attention else persistent_copy(hidden_weight))
+                             if quantize_body else persistent_copy(hidden_weight))
             context_weight = (quantize_bf16_linear_as_mxfp8(context_weight)
-                              if quantize_attention else persistent_copy(context_weight))
+                              if quantize_body else persistent_copy(context_weight))
             recurrent = RecurrentWeights(
                 embedding=embedding,
                 state_weight=persistent_copy(state[:, :2 * rank].contiguous()),

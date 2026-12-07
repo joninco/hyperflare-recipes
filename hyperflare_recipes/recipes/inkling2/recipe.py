@@ -64,6 +64,7 @@ class Inkling2Parameters(RecipeParameters):
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         supported_scopes=("all", "with-vocabulary-head"),
         inherit_draft_body_methods=("dflash2",),
+        inherit_draft_body_scopes=("all", "with-vocabulary-head"),
     )
     draft_quantization: DraftQuantizationParameters | None = None
     row_shard_prefill: bool = param(

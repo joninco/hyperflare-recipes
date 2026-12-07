@@ -3,8 +3,10 @@
 
 """Unit and SM120 CUDA parity tests for Inkling 2 optimization pack paths."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import inspect
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +14,7 @@ import torch
 
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.row_shards import RowShards, row_sharding_fits
-from hyperflare_recipes.parameters import DraftQuantizationParameters
+from hyperflare_recipes.parameters import DraftQuantizationParameters, OnlineMXFP8Parameters
 from hyperflare_recipes.recipes.inkling2 import residual as inkling_residual
 from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
 from hyperflare_recipes.recipes.inkling2.recipe import MINI_RECIPE, RECIPE
@@ -206,30 +208,335 @@ def test_draft_quantization_default_method_and_manifest_inheritance():
     with pytest.raises(UsageError, match="--speculative-method dflash2"):
         restricted.validate(context_none)
 
-    # OnlineMXFP8Parameters manifest inheritance works for Mini DFlash2 and does not
-    # falsely emit draft_body_quantization for Mini DSpark (whose MLP remains BF16).
-    dflash2_params = replace(
-        MINI_RECIPE.parameters,
-        max_concurrency=8,
-        speculation=replace(MINI_RECIPE.parameters.speculation, method="dflash2"),
-        online_mxfp8=replace(MINI_RECIPE.parameters.online_mxfp8, enabled=True),
-    )
-    dflash2_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dflash2_params)
-    dflash2_manifest = {
-        k: (s, v) for k, s, v in dflash2_plan.parameters.manifest_parameters(dflash2_plan.parameter_context)
-    }
-    assert dflash2_manifest["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, "mxfp8")
+    # OnlineMXFP8Parameters manifest inheritance works for Mini DFlash2 across both "all"
+    # and "with-vocabulary-head" scopes, and does not emit draft_body_quantization for DSpark
+    # (whose draft weights are controlled strictly by --draft-body-quantization).
+    for scope in ("all", "with-vocabulary-head"):
+        dflash2_params = replace(
+            MINI_RECIPE.parameters,
+            max_concurrency=8,
+            speculation=replace(MINI_RECIPE.parameters.speculation, method="dflash2"),
+            online_mxfp8=replace(MINI_RECIPE.parameters.online_mxfp8, enabled=True, scope=scope),
+        )
+        dflash2_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dflash2_params)
+        dflash2_manifest = {
+            k: (s, v) for k, s, v in dflash2_plan.parameters.manifest_parameters(dflash2_plan.parameter_context)
+        }
+        assert dflash2_manifest["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, "mxfp8")
 
-    dspark_params = replace(
+        dspark_params = replace(
+            MINI_RECIPE.parameters,
+            max_concurrency=8,
+            online_mxfp8=replace(MINI_RECIPE.parameters.online_mxfp8, enabled=True, scope=scope),
+        )
+        dspark_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dspark_params)
+        dspark_manifest = {
+            k: (s, v) for k, s, v in dspark_plan.parameters.manifest_parameters(dspark_plan.parameter_context)
+        }
+        assert "speculation.draft_body_quantization" not in dspark_manifest
+
+    # Explicit --draft-body-quantization mxfp8 emits DRAFT_WEIGHT scope for DSpark.
+    dspark_explicit = replace(
         MINI_RECIPE.parameters,
         max_concurrency=8,
-        online_mxfp8=replace(MINI_RECIPE.parameters.online_mxfp8, enabled=True),
+        draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, draft_body_quantization="mxfp8"),
     )
-    dspark_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dspark_params)
-    dspark_manifest = {
-        k: (s, v) for k, s, v in dspark_plan.parameters.manifest_parameters(dspark_plan.parameter_context)
+    dspark_explicit_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dspark_explicit)
+    dspark_explicit_manifest = {
+        k: (s, v)
+        for k, s, v in dspark_explicit_plan.parameters.manifest_parameters(dspark_explicit_plan.parameter_context)
     }
-    assert "speculation.draft_body_quantization" not in dspark_manifest
+    assert dspark_explicit_manifest["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, "mxfp8")
+
+    # Subset scopes not listed in inherit_draft_body_scopes do not inherit draft-body MXFP8.
+    subset_ctx = ParameterContext(
+        checkpoint=SimpleNamespace(alias="subset-model"),
+        root=SimpleNamespace(speculation=SimpleNamespace(draft_tokens=7, method="dflash2")),
+    )
+    subset_online = OnlineMXFP8Parameters(
+        enabled=True,
+        scope="kda-input",
+        supported_scopes=("all", "kda-input"),
+    )
+    subset_manifest = {k: (s, v) for k, s, v in subset_online.manifest_parameters(subset_ctx)}
+    assert "speculation.draft_body_quantization" not in subset_manifest
+
+
+def test_model_weights_load_online_mxfp8_scope_forwarding(monkeypatch):
+    from hyperflare_recipes.components import dflash2_weights, vocabulary as vocab_mod
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.inkling2 import dflash, dspark_weights, weights as weights_mod
+
+    assert "online_mxfp8" not in inspect.signature(dspark_weights.DraftWeights.load).parameters
+
+    hidden, vocab = 64, 64
+
+    @dataclass(frozen=True)
+    class _FakeConfig:
+        text: object
+        draft: object = None
+
+    class _FakeLoader:
+        def __init__(self, manifest, device, *, shard, progress=None, vision=True,
+                     online_mxfp8=False, expert_scale_compression=None):
+            self.config = _FakeConfig(
+                text=SimpleNamespace(layers=1, vocabulary=vocab, hidden=hidden, loop=None),
+                draft=None,
+            )
+            self.scale_scratch = ()
+            self.online_mxfp8 = online_mxfp8
+            self._sources = {
+                "model.language_model.embed_tokens.weight": torch.zeros((vocab, hidden), dtype=torch.bfloat16),
+                "lm_head.weight": torch.ones((vocab, hidden), dtype=torch.bfloat16),
+            }
+            self._session = SimpleNamespace(flush=lambda: None)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def _copy(self, dst, src):
+            dst.copy_(src)
+
+        def load_layer(self, index):
+            return f"layer-{index}"
+
+        def load_tensor(self, name):
+            return torch.ones((hidden,), dtype=torch.bfloat16)
+
+    dflash_calls = []
+    dspark_calls = []
+    mxfp8_head_calls = []
+
+    monkeypatch.setattr(weights_mod, "InklingWeightLoader", _FakeLoader)
+    monkeypatch.setattr(weights_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype))
+    monkeypatch.setattr(weights_mod, "persistent_copy", lambda tensor: tensor.clone())
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(dflash, "load_config", lambda snapshot, text: SimpleNamespace(name="dflash"))
+    monkeypatch.setattr(
+        dflash2_weights.DraftWeights,
+        "load",
+        classmethod(lambda cls, *args, **kwargs: dflash_calls.append(kwargs) or "dflash-draft"),
+    )
+    monkeypatch.setattr(
+        dspark_weights.DraftWeights,
+        "load",
+        classmethod(lambda cls, *args, **kwargs: dspark_calls.append(kwargs) or "dspark-draft"),
+    )
+    monkeypatch.setattr(
+        vocab_mod,
+        "mxfp8_draft_head",
+        lambda head: mxfp8_head_calls.append(head) or ("mxfp8-head", head),
+    )
+
+    manifest = SimpleNamespace(snapshot=Path("/tmp/fake-inkling"), tensors={})
+    shard = TensorParallelShard(0, 1)
+
+    for online, mxfp8_vocab, body, expected_dflash_mxfp8 in (
+        (False, False, None, False),
+        (True, False, None, True),
+        (True, True, None, True),
+        (False, False, "mxfp8", True),
+    ):
+        dflash_calls.clear()
+        mxfp8_head_calls.clear()
+        loaded = weights_mod.ModelWeights.load(
+            manifest, torch.device("cpu"), shard=shard, vision=False,
+            speculative_method="dflash2", draft_snapshot=Path("/tmp/fake-dflash"),
+            online_mxfp8=online, mxfp8_vocabulary_head=mxfp8_vocab, draft_body_quantization=body,
+        )
+        assert len(dflash_calls) == 1
+        assert dflash_calls[0]["online_mxfp8"] is expected_dflash_mxfp8
+        assert (len(mxfp8_head_calls) == 1) is mxfp8_vocab
+        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "mxfp8-head") is mxfp8_vocab
+
+    for online, mxfp8_vocab, body in (
+        (False, False, None),
+        (True, False, None),
+        (True, True, None),
+        (False, False, "mxfp8"),
+    ):
+        dspark_calls.clear()
+        mxfp8_head_calls.clear()
+        loaded = weights_mod.ModelWeights.load(
+            manifest, torch.device("cpu"), shard=shard, vision=False,
+            speculative_method="dspark",
+            online_mxfp8=online, mxfp8_vocabulary_head=mxfp8_vocab, draft_body_quantization=body,
+        )
+        assert len(dspark_calls) == 1
+        assert "online_mxfp8" not in dspark_calls[0]
+        assert dspark_calls[0]["draft_body_quantization"] == body
+        assert (len(mxfp8_head_calls) == 1) is mxfp8_vocab
+        assert (isinstance(loaded.unembedding, tuple) and loaded.unembedding[0] == "mxfp8-head") is mxfp8_vocab
+
+
+def test_parallel_draft_round_propose_recurrent_precompute_variants():
+    from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+
+    b, w, block, hidden, vocab = 2, 4, 4, 8, 16
+    device = torch.device("cpu")
+
+    class _PrecomputeHiddenOnlyHead:
+        """Matches PreparedSm103RecurrentProposalHead.step() (no ctx_proj, no **kwargs)."""
+
+        def __init__(self):
+            self.hid_calls = 0
+            self.step_calls = 0
+
+        def begin(self, context):
+            return torch.zeros((context.shape[0], 4), dtype=torch.bfloat16, device=context.device)
+
+        def precompute_hidden(self, hidden_steps):
+            self.hid_calls += 1
+            return hidden_steps + 1.0
+
+        def step(self, state, previous, hidden, context, base, *,
+                 hid_proj: torch.Tensor | None = None, out: torch.Tensor | None = None):
+            assert hid_proj is not None
+            assert out is not None
+            self.step_calls += 1
+            out.copy_(base + 1.0)
+            return state, out
+
+    class _PrecomputeBothHead:
+        """Matches PreparedRecurrentProposalHead.step() with both precompute hooks."""
+
+        def __init__(self):
+            self.hid_calls = 0
+            self.ctx_calls = 0
+            self.step_calls = 0
+
+        def begin(self, context):
+            return torch.zeros((context.shape[0], 4), dtype=torch.bfloat16, device=context.device)
+
+        def precompute_hidden(self, hidden_steps):
+            self.hid_calls += 1
+            return hidden_steps + 1.0
+
+        def precompute_context(self, context):
+            self.ctx_calls += 1
+            return context + 2.0
+
+        def step(self, state, previous, hidden, context, base, *,
+                 hid_proj: torch.Tensor | None = None, ctx_proj: torch.Tensor | None = None,
+                 out: torch.Tensor | None = None):
+            assert hid_proj is not None
+            assert ctx_proj is not None
+            assert out is not None
+            self.step_calls += 1
+            out.copy_(base + 2.0)
+            return state, out
+
+    class _PlainRecurrentHead:
+        """Minimal positional-only recurrent head without precompute hooks."""
+
+        def __init__(self):
+            self.step_calls = 0
+
+        def begin(self, context):
+            return torch.zeros((context.shape[0], 4), dtype=torch.bfloat16, device=context.device)
+
+        def step(self, state, previous, hidden, context, base):
+            self.step_calls += 1
+            return state, base + 3.0
+
+    class _FakeFullProposal:
+        step_gated = False
+        active_steps = w - 1
+
+        def __init__(self):
+            self.seen_steps = []
+
+        def run_step(self, index, scores, drafts, *, pending, seeds, offsets, probabilities,
+                     valid, tokens, tile_masses, token_limits):
+            self.seen_steps.append((index, scores[:, index].clone()))
+            drafts[:, index] = index + 5
+            valid[:, index] = True
+
+    def make_round(recurrent_head):
+        rnd = object.__new__(PreparedParallelDraftRound)
+        rnd.generate_proposals = True
+        rnd.batch = b
+        rnd.width = w
+        rnd.operations = (None, (), None, None)
+        rnd.vocabulary_parallel = True
+        rnd.distribution_confidence = False
+        rnd.draft_mass_shape = (b, w - 1, 1)
+        rnd.probability_shape = (b, w - 1, vocab)
+        rnd.shortlisted_selector = None
+        rnd.selector = None
+        rnd.markov = None
+        rnd.proposal_block = None
+        rnd.full_proposal = _FakeFullProposal()
+        rnd.recurrent = recurrent_head
+        rnd.validator = SimpleNamespace(
+            validate=lambda: (None, None),
+            begin=lambda validated, present=None: SimpleNamespace(
+                lengths=torch.ones(b, dtype=torch.int32, device=device),
+            ),
+        )
+        rnd.validation = lambda x: x
+        rnd.draft = lambda meta: (
+            torch.zeros((b * block, vocab), dtype=torch.bfloat16, device=device),
+            None,
+            {
+                "hidden": torch.ones((b * block, hidden), dtype=torch.bfloat16, device=device),
+                "recurrent_context": torch.ones((b, hidden), dtype=torch.bfloat16, device=device),
+            },
+        )
+        rnd.owner = SimpleNamespace(
+            block_size=block,
+            logit_offset=0,
+            weights=SimpleNamespace(
+                shard=SimpleNamespace(world_size=1),
+                config=SimpleNamespace(draft=SimpleNamespace(noise_token=0)),
+            ),
+            requests=SimpleNamespace(
+                capacity=b,
+                histogram=torch.zeros((b, 1), dtype=torch.int32, device=device),
+                consumed_tokens=torch.zeros(b, dtype=torch.int64, device=device),
+                pending_token=torch.tensor([3, 4], dtype=torch.int64, device=device),
+                generation=torch.zeros(b, dtype=torch.int64, device=device),
+                seed=torch.zeros(b, dtype=torch.int64, device=device),
+                vocab_size=vocab,
+            ),
+            inputs=SimpleNamespace(
+                row_slot_ids=torch.arange(b, dtype=torch.int32, device=device),
+                query_lengths=torch.full((b,), w, dtype=torch.int32, device=device),
+                request_state_rows=torch.arange(b, dtype=torch.int64, device=device).unsqueeze(1),
+                page_tables=torch.zeros((b, 2), dtype=torch.int32, device=device),
+                live_rows=torch.tensor([b], dtype=torch.int32, device=device),
+            ),
+            generation=torch.zeros(b, dtype=torch.int64, device=device),
+            offset=torch.zeros(b, dtype=torch.int64, device=device),
+        )
+        return rnd
+
+    probabilities = torch.zeros((b, w - 1, vocab), dtype=torch.float32, device=device)
+
+    hid_only = _PrecomputeHiddenOnlyHead()
+    rnd_hid = make_round(hid_only)
+    prop_hid = rnd_hid.propose(advance_rng=False, probabilities=probabilities)
+    assert hid_only.hid_calls == 1 and hid_only.step_calls == w - 1
+    assert torch.equal(prop_hid.drafts, torch.tensor([[5, 6, 7], [5, 6, 7]]))
+    assert all(torch.equal(step_scores, torch.ones((b, vocab), dtype=torch.bfloat16))
+               for _, step_scores in rnd_hid.full_proposal.seen_steps)
+
+    both = _PrecomputeBothHead()
+    rnd_both = make_round(both)
+    rnd_both.propose(advance_rng=False, probabilities=probabilities)
+    assert both.hid_calls == 1 and both.ctx_calls == 1 and both.step_calls == w - 1
+    assert all(torch.equal(step_scores, torch.full((b, vocab), 2.0, dtype=torch.bfloat16))
+               for _, step_scores in rnd_both.full_proposal.seen_steps)
+
+    plain = _PlainRecurrentHead()
+    rnd_plain = make_round(plain)
+    rnd_plain.propose(advance_rng=False, probabilities=probabilities)
+    assert plain.step_calls == w - 1
+    assert all(torch.equal(step_scores, torch.full((b, vocab), 3.0, dtype=torch.bfloat16))
+               for _, step_scores in rnd_plain.full_proposal.seen_steps)
 
 
 def test_row_shard_prefill_validation_and_csf_capability_guard(monkeypatch):

@@ -127,7 +127,7 @@ class ModelWeights:
                 draft = DFlashWeights.load(
                     draft_snapshot, dflash_config, device, shard,
                     progress=progress,
-                    online_mxfp8=(draft_body_quantization == "mxfp8" or (online_mxfp8 and not mxfp8_vocabulary_head)),
+                    online_mxfp8=(draft_body_quantization == "mxfp8" or online_mxfp8),
                 )
                 if draft_head_quantization is not None and not shared:
                     draft_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[draft_head_quantization](head)
@@ -136,8 +136,7 @@ class ModelWeights:
                 draft = DraftWeights.load(manifest.snapshot, c, device, shard, target_head=head, progress=progress,
                                           draft_head_quantization=None if shared else draft_head_quantization,
                                           markov_head_quantization=markov_head_quantization,
-                                          draft_body_quantization=draft_body_quantization,
-                                          online_mxfp8=online_mxfp8)
+                                          draft_body_quantization=draft_body_quantization)
         if mxfp8_vocabulary_head:
             from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
             head = mxfp8_draft_head(head)

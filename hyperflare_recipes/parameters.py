@@ -292,6 +292,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
     supported_scopes: tuple[str, ...] = ("all",)
     inherit_dflash2_draft_body: bool = True
     inherit_draft_body_methods: tuple[str, ...] | None = None
+    inherit_draft_body_scopes: tuple[str, ...] = ("all",)
     requires_speculation: bool = False
 
     def __post_init__(self):
@@ -373,7 +374,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
             and spec is not None
             and spec_method in body_methods
             and self.enabled
-            and eff_scope == "all"
+            and eff_scope in self.inherit_draft_body_scopes
         ):
             explicit_body = None if draft_quant is None else draft_quant.draft_body_quantization
             if explicit_body is None:

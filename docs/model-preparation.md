@@ -1540,7 +1540,9 @@ The `inkling-2-small-nvfp4` alias selects the local checkpoint
 `/data/models/Inkling-2-Small-NVFP4`. Preparation requires four SM120 GPUs on
 one host, or four SM121 GPUs with one rank per host, and the bundled DSpark
 weights in `mtp.safetensors`. Target experts retain the
-checkpoint's static NVFP4 scales, with A4 activations for prefill and A16
+checkpoint's static NVFP4 scales by default (optional
+`--expert-scale-compression csf` is described below), with A4 activations for
+prefill and A16
 activations for decoding and speculative verification. DSpark uses MXFP8
 feed-forward projections and BF16 attention and recurrent state. Target and
 draft attention use b12x. The pinned FlashInfer dependency provides relative
@@ -1662,9 +1664,12 @@ Optional SM120/SM121 preparation flags on Inkling 2 Small include
 `--expert-scale-compression csf` (conservative TP4 planning estimate of
 329,000,000,000 bytes, ~3.58 GiB per rank below uncompressed device bytes,
 using two shared per-rank scale scratch buffers), `--online-mxfp8` with
-`--online-mxfp8-scope all` or `with-vocabulary-head`,
+`--online-mxfp8-scope all` or `with-vocabulary-head` (converting eligible BF16
+target dense projections, plus the target vocabulary head under
+`with-vocabulary-head`, without modifying DSpark draft weights),
 `--draft-head-quantization` (`nvfp4` or `mxfp8`),
-`--draft-body-quantization mxfp8`,
+`--draft-body-quantization mxfp8` (converting DSpark BF16 attention and Markov
+recurrent projections to MXFP8),
 `--markov-head-quantization` (`nvfp4`, `mxfp8`, or `fp8`), and
 `--row-shard-prefill` (multi-host TP4 RoCE prefill chunks of at least 2048
 tokens). These flags are implemented and tested through unit and SM120 CUDA
@@ -1708,10 +1713,13 @@ normalized output, and proposes up to seven tokens. Optional
 `--draft-head-quantization` (`nvfp4` or `mxfp8`),
 `--draft-body-quantization mxfp8`, and
 `--markov-head-quantization` (`nvfp4`, `mxfp8`, or `fp8`) quantize the DSpark
-draft weights and proposal heads during preparation while leaving target
-weights unchanged; `--online-mxfp8` (`--online-mxfp8-scope all` or
-`with-vocabulary-head`) also converts eligible BF16 dense projections to MXFP8
-on load. Matched before/after throughput baselines and checkpoint accuracy
+draft weights (attention, Markov recurrent projections, BF16 MLP, and proposal
+heads) during preparation while leaving target weights unchanged;
+`--online-mxfp8` (`--online-mxfp8-scope all` or `with-vocabulary-head`) converts
+eligible BF16 target dense projections (plus the target vocabulary head under
+`with-vocabulary-head`) to MXFP8 on load, and also converts the DFlash2 draft
+body when `--speculative-method dflash2` is selected without altering DSpark
+draft weights. Matched before/after throughput baselines and checkpoint accuracy
 qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
 `--markov-head-quantization fp8` are pending (tracked in `docs/TODO.txt`). Draft KV and
 recurrent context are part of the shared continuation contract. Mixed exports
