@@ -1002,3 +1002,156 @@ def _pcie_offload_tp2_rank(rank: int, rendezvous: str) -> None:
 )
 def test_pcie_offload_tp2_collective_bit_exact_and_zero_memcpy_nodes(tmp_path: Path):
     mp.spawn(_pcie_offload_tp2_rank, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)
+
+
+def test_deepseek41_engram_lcm_export_metadata_and_numerical_equivalence_across_tp1_tp2_tp4(tmp_path: Path):
+    from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41.engram import Tables
+    from ignition.preparation.runtime_core import FileSource
+
+    sizes = [17 + head * 3 for head in range(24)]
+    offsets = []
+    total_rows = 0
+    for size in sizes:
+        offsets.append(total_rows)
+        total_rows += size
+
+    geometry = SimpleNamespace(
+        layer_ids=(1,),
+        num_embeddings=(total_rows,),
+        offsets=(tuple(offsets),),
+        primes=(tuple(sizes),),
+        multipliers=((1, 3, 5, 7),),
+        compressed_vocab_size=64,
+    )
+    w_path = tmp_path / "engram_w.safetensors"
+    s_path = tmp_path / "engram_s.safetensors"
+    w_path.write_bytes(b"\x00" * (112 + total_rows * 256))
+    s_path.write_bytes(b"\x00" * (224 + total_rows * 8))
+    sources = {
+        1: (
+            FileSource(w_path, 112, total_rows * 256),
+            FileSource(s_path, 224, total_rows * 8),
+        )
+    }
+
+    def make_tables(world: int, lcm_shards: int | None) -> Tables:
+        return Tables(
+            geometry=geometry,
+            token_map=tuple(range(64)),
+            sources=sources,
+            inputs={},
+            mailboxes={},
+            sequence=torch.zeros(1, dtype=torch.int64),
+            shard=TensorParallelShard(0, world),
+            row_mapping={},
+            columns=torch.zeros(0, dtype=torch.int64),
+            lcm_shards=lcm_shards,
+        )
+
+    # Legacy TP1 without lcm_shards keeps unpartitioned shared planes without shards.
+    legacy_tp1 = make_tables(1, None).export_metadata()["tables"][0]
+    assert "shards" not in legacy_tp1
+    assert "weights" in legacy_tp1 and "scales" in legacy_tp1
+
+    # Unified LCM (M=4): TP1, TP2, TP4 emit identical canonical shards and identical hash.offsets.
+    metas = {
+        world: make_tables(world, 4).export_metadata()["tables"][0]
+        for world in (1, 2, 4)
+    }
+    expected_ranks = {
+        1: [0, 0, 0, 0],
+        2: [0, 0, 1, 1],
+        4: [0, 1, 2, 3],
+    }
+    for world, table in metas.items():
+        assert "weights" not in table and "scales" not in table
+        shards = table["shards"]
+        assert [s["rank"] for s in shards] == expected_ranks[world]
+        assert table["hash"]["offsets"] == metas[4]["hash"]["offsets"]
+        for pos, (shard, ref_shard) in enumerate(zip(shards, metas[4]["shards"], strict=True)):
+            assert shard["first_row"] == ref_shard["first_row"], f"TP{world} shard {pos}"
+            assert shard["rows"] == ref_shard["rows"], f"TP{world} shard {pos}"
+            assert shard["weights"] == ref_shard["weights"], f"TP{world} shard {pos}"
+            assert shard["scales"] == ref_shard["scales"], f"TP{world} shard {pos}"
+
+    # End-to-end numerical equivalence across TP1, TP2, TP4 (both sharded and AllGather paths)
+    # on a synthetic 24-head table with width=8 (scaled down from 256 for fast CPU validation).
+    torch.manual_seed(123)
+    head_dim = 8
+    out_dim = 32
+    tokens = 6
+    table_values = torch.randn(total_rows, head_dim, dtype=torch.float32)
+    wkv = torch.randn(out_dim, 24 * head_dim, dtype=torch.float32)
+    # Synthesize valid raw canonical hashes in [offsets[h], offsets[h] + sizes[h]) for each token and head.
+    raw_hashes = torch.stack(
+        [torch.randint(offsets[h], offsets[h] + sizes[h], (tokens,), dtype=torch.int64) for h in range(24)],
+        dim=1,
+    )
+    ref_gathered = table_values[raw_hashes].reshape(tokens, 24 * head_dim)
+    ref_out = ref_gathered @ wkv.T
+
+    # Build the 4 canonical shard buffers (identical across TP1/TP2/TP4).
+    buckets = EmbeddingHeadPartition.lcm_buckets(offsets, total_rows, 4)
+    canonical_shards = [
+        torch.cat([table_values[start:end] for start, end in b.source_rows], dim=0)
+        for b in buckets
+    ]
+
+    for world in (1, 2, 4):
+        buckets_per_rank = 4 // world
+        sharded_partial_sum = torch.zeros(tokens, out_dim, dtype=torch.float32)
+        gathered_locals = []
+        for rank in range(world):
+            # Rank's multi-segment plane concatenates its assigned canonical shards.
+            rank_plane = torch.cat(
+                canonical_shards[rank * buckets_per_rank : (rank + 1) * buckets_per_rank], dim=0
+            )
+            part = EmbeddingHeadPartition.for_rank(offsets, total_rows, rank, world, lcm_shards=4)
+            mapping = torch.tensor(part.row_mapping, dtype=torch.int64)
+
+            if world == 1:
+                # TP1: PreparedEngramRequests has head_indices=None -> stages natural order 0..23
+                # remapped through row_mapping into the 4-segment [B_0|B_1|B_2|B_3] plane.
+                starts, ends, dests = mapping.unbind(1)
+                valid = (dests >= 0) & (raw_hashes >= starts) & (raw_hashes < ends)
+                assert bool(valid.all())
+                local_ids = raw_hashes - starts + dests
+                local_emb = rank_plane[local_ids].reshape(tokens, 24 * head_dim)
+                proj_heads = tuple(range(24))
+            else:
+                # TP2 / TP4: PreparedEngramRequests compacts heads using part.heads order.
+                head_idx = torch.tensor(part.heads, dtype=torch.int64)
+                sel_hashes = torch.index_select(raw_hashes, 1, head_idx)
+                sel_map = torch.index_select(mapping, 0, head_idx)
+                starts, ends, dests = sel_map.unbind(1)
+                valid = (dests >= 0) & (sel_hashes >= starts) & (sel_hashes < ends)
+                assert bool(valid.all())
+                local_ids = sel_hashes - starts + dests
+                local_emb = rank_plane[local_ids].reshape(tokens, len(part.heads) * head_dim)
+                proj_heads = part.heads
+
+            proj_cols = torch.tensor(
+                [h * head_dim + c for h in proj_heads for c in range(head_dim)], dtype=torch.int64
+            )
+            proj_w = torch.index_select(wkv, 1, proj_cols)
+            sharded_partial_sum += local_emb @ proj_w.T
+            gathered_locals.append(local_emb)
+
+        torch.testing.assert_close(sharded_partial_sum, ref_out, atol=1e-4, rtol=1e-4)
+
+        if world > 1:
+            # Verify AllGather + projection_full path matches exact reference too.
+            full_emb = torch.cat(gathered_locals, dim=1)
+            full_cols = torch.tensor(
+                [
+                    h * head_dim + c
+                    for r in range(world)
+                    for h in EmbeddingHeadPartition.rank_heads(24, r, world, lcm_shards=4)
+                    for c in range(head_dim)
+                ],
+                dtype=torch.int64,
+            )
+            proj_full_w = torch.index_select(wkv, 1, full_cols)
+            torch.testing.assert_close(full_emb @ proj_full_w.T, ref_out, atol=1e-4, rtol=1e-4)

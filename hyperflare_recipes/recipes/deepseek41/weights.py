@@ -12,6 +12,7 @@ import torch
 from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
+from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
@@ -128,7 +129,8 @@ class ModelWeights:
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
                                  tiered_packer=tiered_packer,
-                                 share_expert_slabs=share_expert_slabs) as loader:
+                                 share_expert_slabs=share_expert_slabs,
+                                 lcm_shards=lcm_shards) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -173,13 +175,14 @@ class ModelWeights:
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
-                 share_expert_slabs=False):
+                 share_expert_slabs=False, lcm_shards=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
+        self.lcm_shards = lcm_shards
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
@@ -291,15 +294,26 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             "attn_norm.weight", "ffn_norm.weight")}
         engram = None
         if not draft and layer in text["engram_layer_ids"]:
+            # At world_size=1 lookup stages all 24 heads in natural order 0..23 while row_mapping
+            # addresses the multi-segment LCM table; sharded TP>1 compacts heads in rank_heads order.
+            engram_heads = (
+                range(24)
+                if shard.world_size == 1
+                else EmbeddingHeadPartition.rank_heads(
+                    24, shard.rank, shard.world_size, lcm_shards=self.lcm_shards
+                )
+            )
             engram = {"projection": self.load_linear_columns(prefix + ".engram.wkv",
-                ((head * 256, (head + 1) * 256) for head in range(shard.rank, 24, shard.world_size))),
+                ((head * 256, (head + 1) * 256) for head in engram_heads)),
                 "weight": persistent_copy(self.load_tensor(prefix + ".engram.q_weight", dtype=torch.float32, temporary=True)
                           * self.load_tensor(prefix + ".engram.k_weight", dtype=torch.float32, temporary=True))}
             if self.engram_full_projection:
                 engram["projection_full"] = self.load_linear_columns(prefix + ".engram.wkv",
                     ((head * 256, (head + 1) * 256)
                      for r in range(shard.world_size)
-                     for head in range(r, 24, shard.world_size)))
+                     for head in EmbeddingHeadPartition.rank_heads(
+                         24, r, shard.world_size, lcm_shards=self.lcm_shards
+                     )))
         return LayerWeights(result, routed, residual, engram)
 
 
