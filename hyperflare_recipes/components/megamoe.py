@@ -76,6 +76,22 @@ def _tiered_block_m(num_experts: int, num_tokens: int, num_topk: int) -> int:
     return block_m
 
 
+def _max_prefill_sparse_bounds(experts: int, capacity: int, top_k: int) -> tuple[int, int]:
+    """Return exact (max_blocks, max_rows) across every prefill row count in [33, capacity]."""
+    max_decode_blocks = 256
+    max_blocks = max_decode_blocks
+    max_rows = max_decode_blocks * 16
+    for t in range(33, capacity + 1):
+        bm = _tiered_block_m(experts, t, top_k)
+        blocks = experts + triton.cdiv(t * top_k, bm)
+        if blocks > max_blocks:
+            max_blocks = blocks
+        rows = blocks * bm
+        if rows > max_rows:
+            max_rows = rows
+    return max_blocks, max_rows
+
+
 class MegaMoeWorkspace:
     """Model-owned protocol storage shared only by serialized, identical geometries.
 
@@ -139,17 +155,8 @@ class MegaMoeWorkspace:
 
                 prepare_split_down(kernel_cache)
                 max_decode_blocks = 256
-                probe_ts = tuple(
-                    t for t in (64, 128, 256, 512, 1024, 1536, 2048, 3072, 3584, g.capacity) if t <= g.capacity
-                )
-                max_prefill_blocks = max(
-                    max_decode_blocks,
-                    *(g.experts + triton.cdiv(t * g.top_k, _tiered_block_m(g.experts, t, g.top_k)) for t in probe_ts),
-                )
-                max_prefill_rows = max(
-                    max_decode_blocks * 16,
-                    *((g.experts + triton.cdiv(t * g.top_k, _tiered_block_m(g.experts, t, g.top_k)))
-                      * _tiered_block_m(g.experts, t, g.top_k) for t in probe_ts),
+                max_prefill_blocks, max_prefill_rows = _max_prefill_sparse_bounds(
+                    g.experts, g.capacity, g.top_k
                 )
                 buf_base = self.buffer.data_ptr()
                 l2_acts, l2_acts_sf = self.views[10], self.views[11]
@@ -394,7 +401,17 @@ class _State:
                     extra_kwargs["sparse_ready_chunk_tail"] = ws.sparse_ready_chunk_tail
                     extra_kwargs["sparse_published_blocks"] = ws.sparse_published_blocks
             else:
-                max_pb = min(ws.sparse_meta.shape[0], q.experts + triton.cdiv(q.rows * q.top_k, q.prefill_block_m))
+                max_pb = q.experts + triton.cdiv(q.rows * q.top_k, q.prefill_block_m)
+                if max_pb > ws.sparse_meta.shape[0]:
+                    raise ValueError(
+                        f"MegaMoE prefill requires {max_pb} sparse blocks (rows={q.rows}, block_m={q.prefill_block_m}) "
+                        f"but workspace sparse_meta holds {ws.sparse_meta.shape[0]}"
+                    )
+                if max_pb * q.prefill_block_m > ws.dense_act_val.shape[0]:
+                    raise ValueError(
+                        f"MegaMoE prefill requires {max_pb * q.prefill_block_m} dense activation rows "
+                        f"but workspace dense_act_val holds {ws.dense_act_val.shape[0]}"
+                    )
                 extra_kwargs["sparse_act_val"] = ws.dense_act_val
                 extra_kwargs["sparse_block_meta"] = ws.sparse_meta[:max_pb]
                 extra_kwargs["sparse_num_blocks"] = ws.sparse_num_blocks
@@ -471,7 +488,6 @@ class _State:
                         q.post_norm_eps,
                     )
             else:
-                max_pb = min(ws.sparse_meta.shape[0], q.experts + triton.cdiv(q.rows * q.top_k, q.prefill_block_m))
                 mod.run_prefill_down(
                     w_hbm,
                     w_host,
@@ -734,6 +750,8 @@ class PreparedMegaMoe:
         base_control, staged_mask, staged_min_cold = None, None, 0
         staged_req_seq, staged_queue_header, staged_compact = None, None, 0
         if staged is not None:
+            if self.plan.query.l1_only_sparse:
+                raise ValueError("expert staging is not supported with l1_only_sparse")
             if self.host_tier is None:
                 raise ValueError("expert staging requires a prepared host tier")
             stager, pending = staged
@@ -780,6 +798,10 @@ class PreparedMegaMoe:
         base_control, staged_mask, staged_min_cold = None, None, 0
         staged_req_seq, staged_queue_header, staged_compact = None, None, 0
         if staged is not None:
+            if q.l1_only_sparse:
+                raise ValueError("expert staging is not supported with l1_only_sparse")
+            if self.host_tier is None:
+                raise ValueError("expert staging requires a prepared host tier")
             stager, pending = staged
             if stager.tier is not self.host_tier:
                 raise ValueError("expert staging must use the consumer's immutable host rows")

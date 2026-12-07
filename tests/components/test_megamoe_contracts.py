@@ -14,7 +14,10 @@ from hyperflare_recipes.components.megamoe import (
     CONTRACT as MEGAMOE_CONTRACT,
     MegaMoeGeometry,
     MegaMoeQuery,
+    PreparedMegaMoe,
+    _max_prefill_sparse_bounds,
     _stage_constants,
+    _tiered_block_m,
     _validate_inputs,
     _validate_weights,
 )
@@ -272,3 +275,60 @@ def test_delivered_fp8_projection_rejects_invalid_weights():
     scales = torch.zeros((64, 1), dtype=torch.int32)
     with pytest.raises(ValueError, match="reference-packed FP8 weights"):
         DeliveredFP8Projection((weight, scales), ready=ready, timings=timings, interval=0)
+
+
+def test_megamoe_prefill_sparse_bounds_cover_all_row_counts():
+    experts, top_k = 256, 8
+    for capacity in (512, 1024, 4096):
+        max_blocks, max_rows = _max_prefill_sparse_bounds(experts, capacity, top_k)
+        for t in range(33, capacity + 1):
+            bm = _tiered_block_m(experts, t, top_k)
+            blocks = experts + (t * top_k + bm - 1) // bm
+            assert max_blocks >= blocks
+            assert max_rows >= blocks * bm
+
+
+def test_megamoe_shared_experts_two_and_staged_l1_only_sparse_guards():
+    g = MegaMoeGeometry(experts=4, capacity=64, top_k=2, hidden=128, intermediate=128, shared_experts=2, activation="relu2")
+    inter = g.intermediate * g.shared_experts
+    gate_up = (
+        torch.zeros((inter, g.hidden), dtype=torch.float8_e4m3fn),
+        torch.empty((g.hidden // 128, inter), dtype=torch.int32).transpose(0, 1),
+    )
+    down = (
+        torch.zeros((g.hidden, inter), dtype=torch.float8_e4m3fn),
+        torch.empty((inter // 128, g.hidden), dtype=torch.int32).transpose(0, 1),
+    )
+    _validate_weights(MegaMoeWeights(gate_up, down), g, shared=True)
+
+    wrong_gate_up = (
+        torch.zeros((g.intermediate, g.hidden), dtype=torch.float8_e4m3fn),
+        torch.empty((g.hidden // 128, g.intermediate), dtype=torch.int32).transpose(0, 1),
+    )
+    with pytest.raises(ValueError, match="packed values and MN-major UTCCP scales"):
+        _validate_weights(MegaMoeWeights(wrong_gate_up, down), g, shared=True)
+
+    g_sparse = MegaMoeGeometry(
+        experts=4, capacity=64, top_k=2, hidden=128, intermediate=128, shared_experts=0, activation="relu2", l1_only_sparse=True
+    )
+    dummy = PreparedMegaMoe.__new__(PreparedMegaMoe)
+    dummy.workspace = SimpleNamespace(geometry=g_sparse, buffer=torch.empty(0, dtype=torch.int8))
+    dummy.plan = SimpleNamespace(
+        query=MegaMoeQuery(
+            rows=4, experts=4, capacity=64, top_k=2, hidden=128, intermediate=128, shared_experts=0,
+            x_sf_stride=(1, 64), shared_sf_stride=(0, 0), shared_block_m=1, clamp=0.0,
+            host_rows=2, host_lane_clusters=2, activation="relu2", l1_only_sparse=True,
+        )
+    )
+    dummy.matrices = []
+    dummy.control = None
+    dummy.host_tier = object()
+    dummy.encoded_inputs = lambda: (None, None, None, None, None, 1)
+    x = torch.zeros((4, 128), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    probs = torch.ones((4, 2), dtype=torch.float32)
+    pad = torch.zeros((4,), dtype=torch.bool)
+    with pytest.raises(ValueError, match="not supported with l1_only_sparse"):
+        dummy(x, ids, probs, pad, staged=(object(), object()))
+    with pytest.raises(ValueError, match="not supported with l1_only_sparse"):
+        dummy.encoded(x, inputs=(None, None), staged=(object(), object()))

@@ -145,8 +145,11 @@ class ContinuationPool(PagedStateStorage):
             raise ValueError("local sliding-window region must align to 128-token KV pages")
         pages_per_row = row_bytes // page_nbytes
         window_pages = geometry.window // PAGE_TOKENS
-        slots = self.backing.shape[0]
+        slots = self.reserved_backing.shape[0]
         n_pages = (slots - 1) * pages_per_row + window_pages
-        flat = self.backing.reshape(-1)[region.offset : region.offset + n_pages * page_nbytes]
-        view = flat.view(torch.float8_e4m3fn).view(n_pages, PAGE_TOKENS, kv_heads, geometry.head_dim)
+        view = self.reserved_backing.view(torch.float8_e4m3fn).as_strided(
+            (n_pages, PAGE_TOKENS, kv_heads, geometry.head_dim),
+            (PAGE_TOKENS * kv_heads * geometry.head_dim, kv_heads * geometry.head_dim, geometry.head_dim, 1),
+            storage_offset=region.offset,
+        )
         return view, pages_per_row, window_pages

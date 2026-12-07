@@ -15,7 +15,7 @@ from hyperflare_recipes.components.ergo_qk_norm_rope import (
     dspark_rms_norm,
 )
 from hyperflare_recipes.components.ergo_window_stage import stage_paged_tail_kv
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.markov_sampling import (
@@ -60,10 +60,10 @@ def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor
 
 
 def _neox_rotary(values: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor) -> torch.Tensor:
-    """Apply Qwen3/NeoX half-split RoPE in FP32 and cast back to BF16."""
-    angles = positions.clamp_min(0).float()[:, None] * inv_freq[None, :]
-    cos = torch.cos(angles)[:, None, :]
-    sin = torch.sin(angles)[:, None, :]
+    """Apply Qwen3/NeoX half-split RoPE with FP64 rotary angles and cast back to BF16."""
+    angles = positions.clamp_min(0).to(torch.float64)[:, None] * inv_freq.to(torch.float64)[None, :]
+    cos = torch.cos(angles).float()[:, None, :]
+    sin = torch.sin(angles).float()[:, None, :]
     f32 = values.float()
     left, right = f32.chunk(2, dim=-1)
     r0 = left * cos - right * sin
@@ -72,7 +72,10 @@ def _neox_rotary(values: torch.Tensor, positions: torch.Tensor, inv_freq: torch.
 
 
 def _inverse_frequencies(head_dim: int, theta: float, device: torch.device) -> torch.Tensor:
-    return 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
+    exponents = torch.arange(0, head_dim, 2, dtype=torch.float64, device=device) / float(head_dim)
+    inv = persistent_copy(1.0 / (float(theta) ** exponents))
+    record_numeric_tensor(inv)
+    return inv
 
 
 class PreparedErgoContext:
@@ -451,10 +454,8 @@ class SpeculativePreparation:
         cos_sin_cache: torch.Tensor,
         router_workspace=None,
         router_handles: dict[int, int] | None = None,
-        lookahead_router_workspace=None,
         aux_stream_handle: int = 0,
         compute_sm_count: int = 0,
-        urgent_lookahead: bool = False,
     ):
         self.page_tokens = PAGE_TOKENS
         self.weights = weights
@@ -476,11 +477,9 @@ class SpeculativePreparation:
                 PreparedErgoDecoder,
                 cos_sin_cache=cos_sin_cache,
                 router_workspace=router_workspace,
-                lookahead_router_workspace=lookahead_router_workspace,
                 router_handles=router_handles,
                 aux_stream_handle=aux_stream_handle,
                 compute_sm_count=compute_sm_count,
-                urgent_lookahead=urgent_lookahead,
             ),
             context=PreparedErgoContext,
             draft=PreparedErgoDraft,
@@ -488,8 +487,10 @@ class SpeculativePreparation:
         )
         device = pool.backing.device
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
-        self.generation = torch.zeros_like(requests.generation)
-        self.offset = torch.zeros_like(requests.generation)
+        self.generation, self.offset = (
+            persistent_zeros(requests.generation.shape, requests.generation.dtype, device)
+            for _ in range(2)
+        )
         self.block_size = weights.config.draft.block_size
         # Ergo-dspark uses sample_from_anchor=True (position 0 predicts draft 0).
         self.logit_offset = 0

@@ -6,6 +6,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 
 def precompute_ergo_inv_freq(
@@ -14,10 +15,11 @@ def precompute_ergo_inv_freq(
     *,
     device: torch.device | str = "cuda",
 ) -> torch.Tensor:
-    """Precompute FP32 ``[head_dim // 2]`` inverse frequencies (256 B) for interleaved-pair RoPE."""
+    """Precompute FP64 ``[head_dim // 2]`` inverse frequencies (512 B) for 1M-context phase-accurate RoPE."""
     if head_dim <= 0 or head_dim % 2 != 0:
         raise ValueError("head_dim must be a positive even integer")
-    return (1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))).contiguous()
+    exponents = torch.arange(0, head_dim, 2, device=device, dtype=torch.float64) / float(head_dim)
+    return (1.0 / (float(rope_theta) ** exponents)).contiguous()
 
 
 def precompute_ergo_cos_sin(
@@ -27,13 +29,13 @@ def precompute_ergo_cos_sin(
     *,
     device: torch.device | str = "cuda",
 ) -> torch.Tensor:
-    """Precompute FP32 ``[max_position, head_dim]`` ``[cos | sin]`` table for interleaved-pair RoPE."""
+    """Precompute FP32 ``[max_position, head_dim]`` ``[cos | sin]`` table using FP64 rotary angles."""
     if head_dim <= 0 or head_dim % 2 != 0:
         raise ValueError("head_dim must be a positive even integer")
-    inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
-    positions = torch.arange(max_position, device=device, dtype=torch.float32)
+    inv_freq = precompute_ergo_inv_freq(head_dim, rope_theta, device=device)
+    positions = torch.arange(max_position, device=device, dtype=torch.float64)
     angles = torch.outer(positions, inv_freq)
-    return torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1).contiguous()
+    return torch.cat((torch.cos(angles).to(torch.float32), torch.sin(angles).to(torch.float32)), dim=-1).contiguous()
 
 
 @triton.jit
@@ -79,11 +81,11 @@ def _ergo_qk_norm_rope_pair(
         f0 = n0.to(tl.float32)
         f1 = n1.to(tl.float32)
         if USE_INV_FREQ:
-            pos_f = tl.load(positions_ptr + tokens, mask=token_mask, other=0).to(tl.float32)[:, None]
-            inv = tl.load(cos_sin_ptr + pairs).to(tl.float32)
+            pos_f = tl.maximum(tl.load(positions_ptr + tokens, mask=token_mask, other=0), 0).to(tl.float64)[:, None]
+            inv = tl.load(cos_sin_ptr + pairs).to(tl.float64)
             angles = pos_f * inv
-            cos = tl.cos(angles)
-            sin = tl.sin(angles)
+            cos = libdevice.cos(angles).to(tl.float32)
+            sin = libdevice.sin(angles).to(tl.float32)
         else:
             pos = tl.load(positions_ptr + tokens, mask=token_mask, other=0).to(tl.int64)[:, None]
             cs = cos_sin_ptr + pos * cos_sin_stride + pairs
@@ -415,10 +417,14 @@ def ergo_qk_norm_rope(
     if apply_rope:
         if positions is None or positions.ndim != 1 or positions.shape[0] < qkv.shape[0]:
             raise ValueError("RoPE layers require 1D positions with length >= num_tokens")
-        if cos_sin_cache.ndim == 1 and cos_sin_cache.shape[0] == head_dim // 2 and cos_sin_cache.dtype == torch.float32:
+        if (
+            cos_sin_cache.ndim == 1
+            and cos_sin_cache.shape[0] == head_dim // 2
+            and cos_sin_cache.dtype in (torch.float64, torch.float32)
+        ):
             use_inv_freq = True
         elif cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != head_dim or cos_sin_cache.dtype != torch.float32:
-            raise ValueError("cos_sin_cache must be FP32 [head_dim//2] inv_freq or [max_position, head_dim]")
+            raise ValueError("cos_sin_cache must be FP64/FP32 [head_dim//2] inv_freq or FP32 [max_position, head_dim]")
 
     cache_flags = (k_cache is not None, v_cache is not None, cache_slots is not None)
     if any(cache_flags) and not all(cache_flags):
@@ -676,11 +682,11 @@ def _dspark_qk_norm_neox_rope_kernel(
     n0 = (x0 * rstd * w0).to(out_ty).to(tl.float32)
     n1 = (x1 * rstd * w1).to(out_ty).to(tl.float32)
 
-    pos = tl.maximum(tl.load(positions_ptr + tokens, mask=token_mask, other=0), 0).to(tl.float32)[:, None]
-    inv = tl.load(inv_freq_ptr + offs).to(tl.float32)
+    pos = tl.maximum(tl.load(positions_ptr + tokens, mask=token_mask, other=0), 0).to(tl.float64)[:, None]
+    inv = tl.load(inv_freq_ptr + offs).to(tl.float64)
     angles = pos * inv
-    cos = tl.cos(angles)
-    sin = tl.sin(angles)
+    cos = libdevice.cos(angles).to(tl.float32)
+    sin = libdevice.sin(angles).to(tl.float32)
     r0 = (n0 * cos - n1 * sin).to(out_ty)
     r1 = (n1 * cos + n0 * sin).to(out_ty)
 
@@ -816,11 +822,11 @@ def _dspark_context_kv_norm_rope_write_5l_kernel(
     n0 = (x0 * rstd * w0).to(out_ty).to(tl.float32)
     n1 = (x1 * rstd * w1).to(out_ty).to(tl.float32)
 
-    pos_f = tl.maximum(tl.load(positions_ptr + tokens, mask=token_mask, other=0), 0).to(tl.float32)[:, None]
-    inv = tl.load(inv_freq_ptr + cols).to(tl.float32)
+    pos_f = tl.maximum(tl.load(positions_ptr + tokens, mask=token_mask, other=0), 0).to(tl.float64)[:, None]
+    inv = tl.load(inv_freq_ptr + cols).to(tl.float64)
     angles = pos_f * inv
-    cos = tl.cos(angles)
-    sin = tl.sin(angles)
+    cos = libdevice.cos(angles).to(tl.float32)
+    sin = libdevice.sin(angles).to(tl.float32)
     r0 = (n0 * cos - n1 * sin).to(out_ty)
     r1 = (n1 * cos + n0 * sin).to(out_ty)
 

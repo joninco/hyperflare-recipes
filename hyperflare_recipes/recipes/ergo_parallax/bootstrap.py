@@ -237,7 +237,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             and p.sm103_host_embed_tokens
             and p.sm103_online_mxfp8
             and p.sm103_stream_overlap
-            and p.sm103_urgent_lookahead
         )
         if config.sm103 is not None:
             sm103 = config.sm103
@@ -255,7 +254,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 host_embed_tokens=p.sm103_host_embed_tokens,
                 online_mxfp8=p.sm103_online_mxfp8,
                 stream_overlap=p.sm103_stream_overlap,
-                urgent_lookahead=p.sm103_urgent_lookahead,
                 context=config.context,
                 split_tier=p.sm103_split_tier,
                 hbm_down_experts=p.sm103_hbm_down_experts,
@@ -331,7 +329,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             dspark=config.dspark,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=weights.config.vocab_size, capacity=slots)
-        inputs = BatchInputs.allocate(max(config.prefill_chunk_size, slots), blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(max_capacity, blocks, device, capacity=slots)
         admission = AdmissionBuffers.allocate(device, vocab_size=weights.config.vocab_size, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -396,7 +394,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             }
         )
         router_workspace = None
-        lookahead_router_workspace = None
         aux_stream = torch.cuda.Stream(device=device, priority=-1)
         aux_stream_handle = int(aux_stream.cuda_stream)
         router_plans = ()
@@ -408,13 +405,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 splits=sm103_router_splits(weights.config.hidden_size),
                 device=device,
             )
-            if sm103.urgent_lookahead:
-                lookahead_router_workspace = SM103RouterWorkspace(
-                    max_rows=SM103_ROUTER_MAX_ROWS,
-                    max_experts=weights.config.num_experts,
-                    splits=sm103_router_splits(weights.config.hidden_size),
-                    device=device,
-                )
             router_plans, router_handles = declare_sm103_router_plans(
                 small_rows,
                 experts=weights.config.num_experts,
@@ -464,11 +454,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 workspace=arena,
                 cos_sin_cache=cos_sin_cache,
                 router_workspace=router_workspace,
-                lookahead_router_workspace=lookahead_router_workspace,
                 router_handles=router_handles,
                 aux_stream_handle=aux_stream_handle,
                 compute_sm_count=compute_sm_count,
-                urgent_lookahead=sm103.urgent_lookahead,
             )
             if draft_depth > 0 and weights.draft is not None and weights.draft.confidence_head is not None:
                 confidence = core_storage.host_allocate("proposal_confidence", (2, slots, draft_depth), torch.float32)
@@ -531,12 +519,10 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                         workspace=arena,
                         cos_sin_cache=cos_sin_cache,
                         router_workspace=router_workspace,
-                        lookahead_router_workspace=lookahead_router_workspace,
                         router_handles=router_handles,
                         aux_stream_handle=aux_stream_handle,
                         compute_sm_count=compute_sm_count,
                         scoring=scoring if kind == "scored_prefill" else None,
-                        urgent_lookahead=sm103.urgent_lookahead,
                     )
                     batch = PreparedBatch(inputs, requests, metadata[name], mode=mode, shard=shard, pool=pool)
                     forward = PreparedGeneration(
@@ -838,7 +824,6 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             weights.mover,
             cos_sin_cache,
             router_workspace,
-            lookahead_router_workspace,
             aux_stream,
             router_plans,
             graph_buffers,

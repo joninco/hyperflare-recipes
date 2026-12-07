@@ -138,7 +138,9 @@ def test_ergo_recipe_registration_config_pool_and_frontend(tmp_path):
     assert sm103.host_lane_clusters == 6
     assert sm103.online_mxfp8 is True
     assert sm103.stream_overlap is True
-    assert sm103.urgent_lookahead is True
+    assert sm103.urgent_lookahead is False
+    with pytest.raises(ValueError, match="urgent_lookahead is unsupported"):
+        ErgoSM103Config.uniform(cfg, urgent_lookahead=True)
     sm103_path = tmp_path / "sm103.json"
     sm103_path.write_text(json.dumps(sm103.to_dict()))
     assert ErgoSM103Config.load(sm103_path) == sm103
@@ -163,7 +165,7 @@ def test_ergo_recipe_registration_config_pool_and_frontend(tmp_path):
 
     cal = ErgoSM103Config.calibrated(split_tier=False)
     cal.validate_model(cfg)
-    assert cal.urgent_lookahead is True
+    assert cal.urgent_lookahead is False
     assert sum(len(pl.hbm) for _, pl in cal.placements) == 63 * 102
     assert sum(len(pl.host) for _, pl in cal.placements) == 63 * 208
 
@@ -224,9 +226,6 @@ def test_ergo_4layer_prefill_and_decode_parity_on_gb300(tmp_path, megamoe_core_s
             router_ws = SM103RouterWorkspace(
                 max_rows=64, max_experts=cfg.num_experts, splits=sm103_router_splits(cfg.hidden_size), device=device
             )
-            la_router_ws = SM103RouterWorkspace(
-                max_rows=64, max_experts=cfg.num_experts, splits=sm103_router_splits(cfg.hidden_size), device=device
-            )
             aux_stream = torch.cuda.Stream(device=device, priority=-1)
             router_plans, router_handles = declare_sm103_router_plans(
                 (1, 8),
@@ -246,7 +245,6 @@ def test_ergo_4layer_prefill_and_decode_parity_on_gb300(tmp_path, megamoe_core_s
                 weights, None, prefill_scratch, prefill_meta, pool,
                 mode="prefill", session=session, name="ergo4.prefill", workspace=arena,
                 cos_sin_cache=cos_sin, router_workspace=router_ws,
-                lookahead_router_workspace=la_router_ws,
                 aux_stream_handle=int(aux_stream.cuda_stream),
                 router_handles=router_handles,
             )
@@ -256,10 +254,8 @@ def test_ergo_4layer_prefill_and_decode_parity_on_gb300(tmp_path, megamoe_core_s
                 weights, None, decode_scratch, decode_meta, pool,
                 mode="decode", session=session, name="ergo4.decode", workspace=arena,
                 cos_sin_cache=cos_sin, router_workspace=router_ws,
-                lookahead_router_workspace=la_router_ws,
                 aux_stream_handle=int(aux_stream.cuda_stream),
                 router_handles=router_handles,
-                urgent_lookahead=sm103.urgent_lookahead,
             )
             session.tune()
 
@@ -416,7 +412,6 @@ def test_ergo_bootstrap_prepare_with_dspark_and_graph_capture_on_gb300(tmp_path,
         sm103_host_lane_clusters=6,
         sm103_inline_csf=True,
         sm103_host_embed_tokens=True,
-        sm103_urgent_lookahead=True,
         sm103_nvfp4_shared=False,
         sm103_nvfp4_dspark_mlp=False,
         compiled_forwards=False,
@@ -727,3 +722,189 @@ def test_ergo_4layer_split_tier_parity_and_compiled_capture_on_gb300(tmp_path, m
         for res in prepared.resources:
             if hasattr(res, "close_host_regions"):
                 res.close_host_regions()
+
+
+@_CUDA_MARK
+def test_ergo_rope_1m_context_parity_on_cuda():
+    """Verify FP64-angle RoPE matches reference/ergo.py at 1M-token positions (target and DSpark)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from hyperflare_recipes.components.ergo_qk_norm_rope import (
+        dspark_qk_norm_neox_rope,
+        ergo_qk_norm_rope,
+        precompute_ergo_inv_freq,
+    )
+    from hyperflare_recipes.recipes.ergo.attention import rotary_inv_freq
+    from hyperflare_recipes.reference.ergo import _apply_rotary_pos_emb, _rms_norm
+
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+    head_dim = 128
+    num_q, num_kv = 4, 2
+    eps = 1e-12
+    theta = 1_000_000.0
+    positions = torch.tensor([0, 127, 65_536, 524_288, 1_000_000, 1_048_575], dtype=torch.int64, device=device)
+    t = positions.numel()
+
+    qkv = torch.randn((t, (num_q + 2 * num_kv) * head_dim), dtype=torch.bfloat16, device=device)
+    q_w = torch.randn((head_dim,), dtype=torch.float32, device=device)
+    k_w = torch.randn((head_dim,), dtype=torch.float32, device=device)
+    inv_freq = precompute_ergo_inv_freq(head_dim=head_dim, rope_theta=theta, device=device)
+    ref_inv_freq = rotary_inv_freq(head_dim, theta, device)
+    assert inv_freq.dtype == torch.float64
+    assert torch.equal(inv_freq, ref_inv_freq)
+
+    q_out, k_out, _ = ergo_qk_norm_rope(
+        qkv,
+        q_weight=q_w,
+        k_weight=k_w,
+        num_q_heads=num_q,
+        num_kv_heads=num_kv,
+        eps=eps,
+        positions=positions,
+        cos_sin_cache=inv_freq,
+    )
+
+    q_raw = qkv[:, : num_q * head_dim].view(t, num_q, head_dim)
+    k_raw = qkv[:, num_q * head_dim : (num_q + num_kv) * head_dim].view(t, num_kv, head_dim)
+    angles_f64 = positions.to(torch.float64)[:, None] * ref_inv_freq[None, :]
+    emb = torch.repeat_interleave(angles_f64, 2, dim=-1)
+    q_ref, k_ref = _apply_rotary_pos_emb(
+        _rms_norm(q_raw, q_w, eps, out_dtype=torch.bfloat16),
+        _rms_norm(k_raw, k_w, eps, out_dtype=torch.bfloat16),
+        emb.cos().float(),
+        emb.sin().float(),
+    )
+    assert (q_out.float() - q_ref.float()).abs().max().item() <= 2e-2
+    assert (k_out.float() - k_ref.float()).abs().max().item() <= 2e-2
+
+    # Verify DSpark half-split NeoX RoPE against FP64 reference at 1M positions.
+    dq, dk, _ = dspark_qk_norm_neox_rope(
+        qkv,
+        q_weight=q_w,
+        k_weight=k_w,
+        inv_freq=inv_freq,
+        positions=positions,
+        num_q_heads=num_q,
+        num_kv_heads=num_kv,
+        eps=eps,
+    )
+    cos = torch.cos(angles_f64).float()[:, None, :]
+    sin = torch.sin(angles_f64).float()[:, None, :]
+
+    def _ref_neox(x, w):
+        n = _rms_norm(x, w, eps, out_dtype=torch.bfloat16).float()
+        l, r = n.chunk(2, dim=-1)
+        return torch.cat((l * cos - r * sin, r * cos + l * sin), dim=-1).to(torch.bfloat16)
+
+    assert (dq.float() - _ref_neox(q_raw, q_w).float()).abs().max().item() <= 2e-2
+    assert (dk.float() - _ref_neox(k_raw, k_w).float()).abs().max().item() <= 2e-2
+
+
+@_CUDA_MARK
+def test_ergo_local_decode_pages_uses_reserved_extent_and_safe_tuning_pages(megamoe_core_storage):
+    """Verify local_decode_pages covers reserved_backing and tuning_page_count stays within backed rows."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    _require_checkpoints()
+    cfg = ModelConfig.load(ERGO_CHECKPOINT)
+    shard = TensorParallelShard(0, 1)
+    device = torch.device("cuda")
+    pool = ContinuationPool.allocate(
+        cfg,
+        shard,
+        slots=6,
+        pages=4,
+        device=device,
+        storage=megamoe_core_storage,
+        maximum_pages=8,
+        maximum_rows=10,
+        backed_slots=3,
+        dspark=False,
+    )
+    assert pool.backing.shape[0] == 6
+    assert pool.reserved_backing.shape[0] == 10
+    assert int(pool.memory_capacity[0].item()) == 3
+
+    key_pages, row_stride, win_pages = pool.local_decode_pages(1, "key")
+    expected_reserved_pages = (pool.reserved_backing.shape[0] - 1) * row_stride + win_pages
+    assert key_pages.shape[0] == expected_reserved_pages
+
+    backed = int(pool.memory_capacity[0].item())
+    safe_tuning_pages = (backed - 1) * row_stride + win_pages
+    region = pool.layout.region("layer1.key")
+    page_nbytes = 128 * cfg.attention(1).local(shard)[1] * cfg.attention(1).head_dim
+    last_byte_end = region.offset + safe_tuning_pages * page_nbytes
+    assert last_byte_end <= backed * pool.layout.row_bytes
+    assert region.offset + (backed * row_stride) * page_nbytes > backed * pool.layout.row_bytes
+
+
+@_CUDA_MARK
+def test_ergo_sparse_down_decode_pdl_compiles_and_handles_empty_chunks(tmp_path):
+    """Verify PDL decode kernel compiles cleanly and handles mixed empty/non-empty chunks without deadlocking."""
+    device = _require_sm103()
+    from hyperflare_recipes.components.ergo_split_down import (
+        pack_down_neuron_major,
+        pack_down_scales_4bit,
+        prepare as prepare_split_down,
+    )
+
+    mod = prepare_split_down(_kernel_cache(tmp_path))
+    torch.manual_seed(0)
+    e = 2
+    w_raw = torch.randint(0, 256, (e, 8192, 2048), dtype=torch.uint8, device=device)
+    s_raw = torch.full((e, 8192, 128), 127, dtype=torch.uint8, device=device)
+    w_hbm = pack_down_neuron_major(w_raw)
+    w_host = torch.empty((0,), dtype=torch.uint8, device=device)
+    s_base, s_delta = pack_down_scales_4bit(s_raw)
+    down_slot_map = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+    max_b = 4
+    # Block 0 has 1 active neuron, Block 1 has 0 active neurons (exercises k_beg >= k_total path).
+    sparse_act_idx = torch.zeros((max_b, 4096), dtype=torch.int16, device=device)
+    sparse_act_idx[0, 0] = 3
+    sparse_act_cnt = torch.tensor([1, 0, 0, 0], dtype=torch.int32, device=device)
+    sparse_act_val = torch.zeros((max_b, 4096, 16), dtype=torch.bfloat16, device=device)
+    sparse_act_val[0, 0, 0] = 1.0
+    sparse_meta = torch.zeros((max_b, 258), dtype=torch.int32, device=device)
+    sparse_meta[0, 0] = 0
+    sparse_meta[0, 1] = 1
+    sparse_meta[0, 2] = (0 << 8) | 0
+    sparse_meta[1, 0] = 1
+    sparse_meta[1, 1] = 1
+    sparse_meta[1, 2] = (0 << 8) | 1
+    sparse_num_blocks = torch.tensor([3], dtype=torch.int32, device=device)  # (2 + 1)
+
+    sparse_tile_done = torch.zeros((max_b,), dtype=torch.int32, device=device)
+    # Publish chunk 0 for pb=0 (non-empty) and chunk 0 for pb=1 (empty: k_beg=0 >= k_total=0)
+    sparse_ready_chunks = torch.zeros((max_b * 64,), dtype=torch.int32, device=device)
+    sparse_ready_chunks[0] = ((0 << 8) | 0) + 1
+    sparse_ready_chunks[1] = ((1 << 8) | 0) + 1
+    sparse_ready_chunk_tail = torch.tensor([2], dtype=torch.int32, device=device)
+    sparse_published_blocks = torch.tensor([2], dtype=torch.int32, device=device)
+    sparse_task_cursor = torch.zeros((1,), dtype=torch.int32, device=device)
+
+    post_norm = torch.ones((8192,), dtype=torch.bfloat16, device=device)
+    topk_idx = torch.tensor([[0, 1, 0, 0, 0, 0, 0, 0]], dtype=torch.int64, device=device)
+    topk_weights = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=device)
+    v_buf = torch.zeros((max_b, 16, 8192), dtype=torch.float32, device=device)
+    slot_out = torch.zeros((1, 8, 8192), dtype=torch.float32, device=device)
+    y_pdl = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    y_std = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+
+    mod.run_sparse_down_decode_pdl(
+        w_hbm, w_host, down_slot_map, s_base, s_delta,
+        sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
+        sparse_tile_done, sparse_ready_chunks, sparse_ready_chunk_tail, sparse_published_blocks,
+        sparse_task_cursor, post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_pdl, 64, 1e-12,
+    )
+    # Reset buffers for standalone comparison (run_sparse_down_decode_pdl resets sparse_act_cnt/sparse_num_blocks).
+    sparse_act_cnt[0] = 1
+    sparse_num_blocks[0] = 3
+    mod.run_sparse_down_decode(
+        w_hbm, w_host, down_slot_map, s_base, s_delta,
+        sparse_act_idx, sparse_act_cnt, sparse_act_val, sparse_meta, sparse_num_blocks,
+        post_norm, topk_idx, topk_weights, v_buf, slot_out, None, y_std, 1, 1e-12,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(y_pdl, y_std)

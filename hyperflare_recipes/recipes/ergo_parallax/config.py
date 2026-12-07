@@ -143,8 +143,9 @@ class ModelConfig:
             raise ValueError("Ergo SM103 preparation requires MXFP4 routed experts")
         if (text.get("moe_routing_method") != "sigmoid_topk"
                 or not text.get("moe_expert_output_rms_norm", False)
-                or text.get("tie_word_embeddings", False)):
-            raise ValueError("unsupported Ergo routing, normalization, or embedding configuration")
+                or text.get("tie_word_embeddings", False)
+                or text.get("global_attention_scale") is not None):
+            raise ValueError("unsupported Ergo routing, normalization, attention scaling, or embedding configuration")
         hidden = int(text["hidden_size"])
         intermediate = int(text["moe_intermediate_size"])
         head_dim = int(text["head_dim"])
@@ -248,7 +249,7 @@ class ErgoSM103Config:
     host_embed_tokens: bool = True
     online_mxfp8: bool = True
     stream_overlap: bool = True
-    urgent_lookahead: bool = True
+    urgent_lookahead: bool = False
     split_tier: bool = False
     hbm_down_experts: int = 24
     hbm_down_by_layer: tuple[tuple[str, int], ...] = ()
@@ -309,7 +310,7 @@ class ErgoSM103Config:
         host_lane_clusters: int = 6,
         online_mxfp8: bool = True,
         stream_overlap: bool = True,
-        urgent_lookahead: bool = True,
+        urgent_lookahead: bool = False,
         prefill_staging: PrefillExpertStaging | None = None,
         context: int | None = None,
         split_tier: bool = False,
@@ -403,7 +404,7 @@ class ErgoSM103Config:
             host_embed_tokens=bool(value.get("host_embed_tokens", True)),
             online_mxfp8=bool(value.get("online_mxfp8", True)),
             stream_overlap=bool(value.get("stream_overlap", True)),
-            urgent_lookahead=bool(value.get("urgent_lookahead", mover is not None)),
+            urgent_lookahead=bool(value.get("urgent_lookahead", False)),
             split_tier=bool(value.get("split_tier", False)),
             hbm_down_experts=int(value.get("hbm_down_experts", 24)),
             hbm_down_by_layer=hbm_down_by_layer,
@@ -426,6 +427,8 @@ class ErgoSM103Config:
                 or type(self.nvfp4_shared) is not bool
                 or type(self.nvfp4_dspark_mlp) is not bool):
             raise ValueError("Ergo SM103 boolean flags must be booleans")
+        if self.urgent_lookahead:
+            raise ValueError("Ergo SM103 urgent_lookahead is unsupported: mover lookahead prefetch is not implemented")
         if type(self.hbm_down_experts) is not int or self.hbm_down_experts < 0:
             raise ValueError("Ergo SM103 hbm_down_experts must be a nonnegative integer")
         if self.split_tier:

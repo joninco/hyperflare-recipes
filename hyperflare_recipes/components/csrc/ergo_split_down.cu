@@ -269,6 +269,24 @@ __device__ __forceinline__ int32_t ld_acquire_gpu_s32(const int32_t* ptr) {
     return v;
 }
 
+__device__ __forceinline__ int32_t ld_relaxed_gpu_s32(const int32_t* ptr) {
+    int32_t v;
+    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ uint16_t ld_relaxed_gpu_u16(const uint16_t* ptr) {
+    uint16_t v;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return v;
+}
+
+__device__ __forceinline__ nv_bfloat16 ld_relaxed_gpu_bf16(const nv_bfloat16* ptr) {
+    uint16_t bits;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(bits) : "l"(ptr));
+    return __ushort_as_bfloat16(bits);
+}
+
 template <int STAGES, int BATCH_K, int MAX_M_REG>
 __global__ void ergo_sparse_down_decode_pdl_kernel(
     const uint8_t*     __restrict__ w_hbm,
@@ -347,16 +365,19 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
         const int pb = packed >> 8;
         const int chunk = packed & 0xFF;
         const int h_block = smem_h_block;
-        const int k_total = __ldg(sparse_act_cnt + pb);
+        const int k_total = ld_relaxed_gpu_s32(sparse_act_cnt + pb);
         const int k_beg = chunk * K_CHUNK;
-        if (k_beg >= k_total) continue;
+        if (k_beg >= k_total) {
+            __syncthreads();
+            continue;
+        }
         const int k_end = min(k_beg + K_CHUNK, k_total);
         const int num_k = k_end - k_beg;
         const int num_batches = (num_k + BATCH_K - 1) / BATCH_K;
 
         const int32_t* meta = sparse_meta + static_cast<size_t>(pb) * kMetaStride;
-        const int e_id = __ldg(meta + 0);
-        const int valid_m = min(__ldg(meta + 1), MAX_M_REG);
+        const int e_id = ld_relaxed_gpu_s32(meta + 0);
+        const int valid_m = min(ld_relaxed_gpu_s32(meta + 1), MAX_M_REG);
         const int32_t slot = __ldg(down_slot_map + e_id);
         const uint8_t* w_exp = (slot >= 0)
             ? (w_hbm + static_cast<size_t>(slot) * (4096ull * 4096ull))
@@ -374,7 +395,7 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
             #pragma unroll
             for (int bk = 0; bk < BATCH_K; ++bk) {
                 if (bk < b_cnt) {
-                    uint32_t j = static_cast<uint32_t>(__ldg(idx_row + b_start + bk));
+                    uint32_t j = static_cast<uint32_t>(ld_relaxed_gpu_u16(idx_row + b_start + bk));
                     cp_async_bulk_1d(&smem_w[stage][bk][0], w_exp + static_cast<size_t>(j) * 4096ull + byte_off,
                                      BYTES_PER_CTA, &mbar[stage]);
                 }
@@ -408,7 +429,7 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
             for (int bk = 0; bk < BATCH_K; ++bk) {
                 if (bk >= b_cnt) break;
                 int ki = b_start + bk;
-                uint32_t j = static_cast<uint32_t>(__ldg(idx_row + ki));
+                uint32_t j = static_cast<uint32_t>(ld_relaxed_gpu_u16(idx_row + ki));
                 int grp = static_cast<int>(j >> 5);
                 if (grp != last_grp) {
                     last_grp = grp;
@@ -425,21 +446,21 @@ __global__ void ergo_sparse_down_decode_pdl_kernel(
 
                 const nv_bfloat16* v_ptr = val_row + static_cast<size_t>(ki) * kDecodeBlockM;
                 if constexpr (MAX_M_REG == 1) {
-                    float a0 = __bfloat162float(__ldg(v_ptr));
+                    float a0 = __bfloat162float(ld_relaxed_gpu_bf16(v_ptr));
                     acc[0][0] = fmaf(a0, w0, acc[0][0]);
                     acc[0][1] = fmaf(a0, w1, acc[0][1]);
                     acc[0][2] = fmaf(a0, w2, acc[0][2]);
                     acc[0][3] = fmaf(a0, w3, acc[0][3]);
                 } else {
                     if (valid_m == 1) {
-                        float a0 = __bfloat162float(__ldg(v_ptr));
+                        float a0 = __bfloat162float(ld_relaxed_gpu_bf16(v_ptr));
                         acc[0][0] = fmaf(a0, w0, acc[0][0]);
                         acc[0][1] = fmaf(a0, w1, acc[0][1]);
                         acc[0][2] = fmaf(a0, w2, acc[0][2]);
                         acc[0][3] = fmaf(a0, w3, acc[0][3]);
                     } else {
                         for (int m = 0; m < valid_m; ++m) {
-                            float am = __bfloat162float(__ldg(v_ptr + m));
+                            float am = __bfloat162float(ld_relaxed_gpu_bf16(v_ptr + m));
                             acc[m][0] = fmaf(am, w0, acc[m][0]);
                             acc[m][1] = fmaf(am, w1, acc[m][1]);
                             acc[m][2] = fmaf(am, w2, acc[m][2]);
@@ -1416,8 +1437,11 @@ __global__ void pack_down_neuron_major_kernel(
 }
 
 // Fast GPU packer: packs down_proj_scale [E, 8192, 128] U8 into:
-//   s_base  [E, 128] U8 (min exponent clamped to max_exp - 15 so large exponents are 100% lossless)
+//   s_base  [E, 128] U8 (base = max(min_exp, max_exp - 15), preserving the top 16 exponent levels)
 //   s_delta [E, 128, 4096] U8 ([E, 128, 64 n_tiles, 32 lanes, 2 bytes], 4-bit delta per channel)
+// Note: any channel with exponent < max_exp - 15 is clamped up to max_exp - 15. On Amazon-FMR/Ergo
+// (16,911,433,728 scales across 63 MoE layers), 3 scales (1.77e-10, all in layer 61 expert 174) clamp
+// by +1 exponent (2^-19 -> 2^-18 vs group max 2^-3; isolated affected-row rel_l2 <= 5.47e-5).
 __global__ void pack_down_scales_4bit_kernel(
     const uint8_t* __restrict__ src,    // [E, 8192, 128] U8
     uint8_t*       __restrict__ s_base, // [E, 128] U8

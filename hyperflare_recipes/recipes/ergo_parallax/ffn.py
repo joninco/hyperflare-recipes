@@ -21,92 +21,12 @@ from hyperflare_recipes.components.megamoe import (
     _predict_only_op,
 )
 from hyperflare_recipes.components.mlp import PreparedUngatedMLP
-try:
-    from hyperflare_recipes.components.sm103_expert_mover import publish_urgent_prefetch
-except ImportError:
-    publish_urgent_prefetch = None
 from hyperflare_recipes.components.sm103_router import (
     SM103_ROUTER_COMPONENT,
     SM103_ROUTER_MAX_ROWS,
     run_sm103_router,
 )
 from ignition.preparation.scratch import ScratchArena
-
-
-@torch.library.custom_op("flare::ergo_async_lookahead", mutates_args=("part_buf", "la_ids", "la_probs", "queue_header"))
-def _ergo_async_lookahead_op(
-    source: torch.Tensor,
-    gate_weight: torch.Tensor,
-    router_bias: torch.Tensor,
-    valid: torch.Tensor,
-    placement_2d: torch.Tensor,
-    part_buf: torch.Tensor,
-    la_ids: torch.Tensor,
-    la_probs: torch.Tensor,
-    next_live_slot_map: torch.Tensor,
-    queue_header: torch.Tensor,
-    scaling: float,
-    router_handle: int,
-    target_layer: int,
-    host_limit: int,
-    max_urgent: int,
-    megamoe_handle: int,
-    aux_stream: int,
-) -> None:
-    router = require_prepared(plan_from_handle(router_handle), SM103_ROUTER_COMPONENT, source.device)
-    moe_plan = plan_from_handle(megamoe_handle)
-    moe_state = require_prepared(moe_plan, moe_plan.component_id, source.device)
-    main = torch.cuda.current_stream(source.device)
-    auxiliary = torch.cuda.ExternalStream(aux_stream, device=source.device)
-    auxiliary.wait_stream(main)
-    with torch.cuda.stream(auxiliary):
-        router.run(
-            source,
-            gate_weight,
-            router_bias,
-            None,
-            None,
-            valid,
-            placement_2d,
-            part_buf,
-            la_ids,
-            la_probs,
-            None,
-            scaling,
-        )
-        if moe_state.mover_binding is not None:
-            moe_state.mover_binding.launch_publish_urgent_prefetch(
-                la_ids,
-                la_probs,
-                next_live_slot_map,
-                queue_header,
-                target_layer,
-                host_limit,
-                max_urgent,
-            )
-
-
-@_ergo_async_lookahead_op.register_fake
-def _ergo_async_lookahead_op_fake(
-    source,
-    gate_weight,
-    router_bias,
-    valid,
-    placement_2d,
-    part_buf,
-    la_ids,
-    la_probs,
-    next_live_slot_map,
-    queue_header,
-    scaling,
-    router_handle,
-    target_layer,
-    host_limit,
-    max_urgent,
-    megamoe_handle,
-    aux_stream,
-):
-    pass
 
 
 @torch.library.custom_op("flare::ergo_join_aux_stream", mutates_args=("anchor",))
@@ -121,9 +41,6 @@ def _ergo_join_aux_stream_op_fake(anchor, aux_stream):
     pass
 
 
-torch.library._register_effectful_op(
-    torch.ops.flare.ergo_async_lookahead.default, torch.library.EffectType.ORDERED
-)
 torch.library._register_effectful_op(
     torch.ops.flare.ergo_join_aux_stream.default, torch.library.EffectType.ORDERED
 )
@@ -211,21 +128,12 @@ class PreparedErgoMoE:
         router_workspace=None,
         router_handle: int | None = None,
         compute_sm_count: int = 0,
-        next_lookahead: tuple | None = None,
-        lookahead_targets: tuple = (),
-        lookahead_router_workspace=None,
         aux_stream_handle: int = 0,
     ):
         self.weights = weights
         self.config = config
         self.router_workspace = router_workspace
-        self.lookahead_router_workspace = lookahead_router_workspace or router_workspace
         self.router_handle = router_handle
-        self.lookahead_targets = (
-            tuple(lookahead_targets)
-            if lookahead_targets
-            else ((next_lookahead,) if next_lookahead is not None else ())
-        )
         self.aux_stream_handle = int(aux_stream_handle)
         rows = source.shape[0]
         device = source.device
@@ -369,65 +277,6 @@ class PreparedErgoMoE:
                         ids_ws, op.live_slot_map, pb.queue_header, op.plan.handle, self.aux_stream_handle
                     )
                     used_aux = True
-            for target in self.lookahead_targets:
-                (
-                    next_gate_w,
-                    next_router_b,
-                    next_placement_2d,
-                    next_live_slot_map,
-                    queue_header,
-                    target_layer,
-                    host_limit,
-                    max_urgent,
-                ) = target
-                la_ids_i64 = torch.empty((rows, self.config.top_k), dtype=torch.int64, device=hidden_states.device)
-                la_probs = torch.empty((rows, self.config.top_k), dtype=torch.float32, device=hidden_states.device)
-                if self.aux_stream_handle != 0 and self.lookahead_router_workspace is not None:
-                    _ergo_async_lookahead_op(
-                        hidden_states,
-                        next_gate_w,
-                        next_router_b,
-                        valid,
-                        next_placement_2d,
-                        self.lookahead_router_workspace.part_buf,
-                        la_ids_i64,
-                        la_probs,
-                        next_live_slot_map,
-                        queue_header,
-                        self.config.routed_scaling_factor,
-                        self.router_handle,
-                        target_layer,
-                        host_limit,
-                        max_urgent,
-                        op.plan.handle,
-                        self.aux_stream_handle,
-                    )
-                    used_aux = True
-                else:
-                    run_sm103_router(
-                        hidden_states,
-                        next_gate_w,
-                        next_router_b,
-                        None,
-                        valid,
-                        None,
-                        next_placement_2d,
-                        self.router_workspace.part_buf,
-                        la_ids_i64,
-                        la_probs,
-                        self.config.routed_scaling_factor,
-                        self.router_handle,
-                    )
-                    publish_urgent_prefetch(
-                        la_ids_i64,
-                        la_probs,
-                        next_live_slot_map,
-                        queue_header,
-                        target_layer,
-                        host_limit,
-                        max_urgent,
-                        op.plan.handle,
-                    )
             routed_out = op.encoded(hidden_states, encoded_inputs, layer_entered=decouple)
             if used_aux:
                 _ergo_join_aux_stream_op(routed_out, self.aux_stream_handle)
@@ -478,43 +327,6 @@ class PreparedErgoMoE:
                 self.router_handle,
             )
             ids_i32 = ids_i64.to(torch.int32)
-            for target in self.lookahead_targets:
-                (
-                    next_gate_w,
-                    next_router_b,
-                    next_placement_2d,
-                    next_live_slot_map,
-                    queue_header,
-                    target_layer,
-                    host_limit,
-                    max_urgent,
-                ) = target
-                la_ids_i64 = torch.empty((rows, self.config.top_k), dtype=torch.int64, device=hidden_states.device)
-                la_probs = torch.empty((rows, self.config.top_k), dtype=torch.float32, device=hidden_states.device)
-                run_sm103_router(
-                    hidden_states,
-                    next_gate_w,
-                    next_router_b,
-                    None,
-                    valid,
-                    None,
-                    next_placement_2d,
-                    self.router_workspace.part_buf,
-                    la_ids_i64,
-                    la_probs,
-                    self.config.routed_scaling_factor,
-                    self.router_handle,
-                )
-                publish_urgent_prefetch(
-                    la_ids_i64,
-                    la_probs,
-                    next_live_slot_map,
-                    queue_header,
-                    target_layer,
-                    host_limit,
-                    max_urgent,
-                    self.mega_moe.plan.handle,
-                )
         else:
             logits = self.gate_proj(hidden_states)
             u = torch.sigmoid(logits)

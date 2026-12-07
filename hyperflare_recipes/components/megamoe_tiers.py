@@ -106,7 +106,7 @@ class MegaMoeLayerLayout:
                 hidden_size=g.hidden, intermediate_size=g.intermediate,
                 projection_names=projection_names, scale_name=scale_name)
         shared = (pack_shared_fp8_planes(load_shared_fp8_planes(loader, shared_prefix,
-            hidden_size=g.hidden, intermediate_size=g.intermediate, block_size=block_size,
+            hidden_size=g.hidden, intermediate_size=g.intermediate * g.shared_experts, block_size=block_size,
             projection_names=projection_names, scale_name=scale_name)) if shared_prefix is not None else None)
         mapping = [0] * len(prefixes)
         for row, canonical in enumerate(physical):

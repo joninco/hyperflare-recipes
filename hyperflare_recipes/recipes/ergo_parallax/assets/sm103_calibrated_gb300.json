@@ -5,7 +5,7 @@
   "host_embed_tokens": true,
   "online_mxfp8": true,
   "stream_overlap": true,
-  "urgent_lookahead": true,
+  "urgent_lookahead": false,
   "dynamic_mover": {
     "worker_sm_count": 8,
     "spare_slots": 1,

@@ -116,13 +116,6 @@ if _HAS_PARAMETERS:
             scope=ParameterScope.DEPLOYMENT,
             help="overlap the shared ReLU2 expert on an auxiliary CUDA stream alongside routed MegaMoE",
         )
-        sm103_urgent_lookahead: bool = param(
-            False,
-            flag="--sm103-urgent-lookahead",
-            group="sm103 parallax options",
-            scope=ParameterScope.DEPLOYMENT,
-            help="run next-layer router lookahead on h_L to prefetch cold experts when dynamic mover is enabled",
-        )
         sm103_config: str | None = param(
             None,
             flag="--sm103-config",
@@ -160,7 +153,6 @@ else:
         sm103_nvfp4_shared: bool = True
         sm103_nvfp4_dspark_mlp: bool = False
         sm103_stream_overlap: bool = True
-        sm103_urgent_lookahead: bool = False
         sm103_config: str | None = None
         draft_checkpoint: str | None = None
 

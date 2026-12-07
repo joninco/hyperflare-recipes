@@ -12,6 +12,8 @@ from hyperflare_recipes.components.ergo_window_stage import stage_local_kv_verif
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.window_attention import commit_window
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import PAGE_TOKENS
 
@@ -170,7 +172,10 @@ class PreparedErgoAttention:
                 else:
                     key, value = scratch.window_key, scratch.window_value
                 self.staged_shape = tuple(key.shape)
-                self.staged_pages = torch.arange(key.shape[0], dtype=torch.int32, device=source.device).view(rows, -1)
+                self.staged_pages = persistent_copy(
+                    torch.arange(key.shape[0], dtype=torch.int32, device=source.device).view(rows, -1)
+                )
+                record_numeric_tensor(self.staged_pages)
                 pages_ex = self.staged_pages
                 window = self.geometry.window - 1
             else:
@@ -188,7 +193,11 @@ class PreparedErgoAttention:
             tuning_page_count = (
                 key.shape[0]
                 if mode in ("prefill", "verify")
-                else min(key.shape[0], value.shape[0], int(pool.memory_capacity[0].item()) * self.local_row_page_stride)
+                else min(
+                    key.shape[0],
+                    value.shape[0],
+                    (int(pool.memory_capacity[0].item()) - 1) * self.local_row_page_stride + self.local_window_pages,
+                )
             )
         else:
             tuning_page_count = int(pool.memory_capacity[1].item())
@@ -313,7 +322,11 @@ class PreparedErgoAttention:
                 staged_value = torch.empty(self.staged_shape, dtype=torch.float8_e4m3fn, device=query.device)
                 _stage_window(self.key_cache, key, staged_key, m.state_rows[0], m.starts[0], m.lengths[0])
                 _stage_window(self.value_cache, value, staged_value, m.state_rows[0], m.starts[0], m.lengths[0])
-                lengths = m.starts.clamp(max=g.window).int() + m.lengths if local_lengths is None else local_lengths
+                lengths = (
+                    torch.where(m.lengths > 0, m.starts.clamp(max=g.window).int() + m.lengths, 0)
+                    if local_lengths is None
+                    else local_lengths
+                )
                 attended = self.attention(
                     query,
                     k_cache=staged_key,
@@ -328,7 +341,11 @@ class PreparedErgoAttention:
                 staged_key, staged_value = stage_local_kv_verify(
                     self.key_cache, self.value_cache, key, value, m, self.staged_shape
                 )
-                lengths = m.starts.clamp(max=g.window).int() + m.lengths if local_lengths is None else local_lengths
+                lengths = (
+                    torch.where(m.lengths > 0, m.starts.clamp(max=g.window).int() + m.lengths, 0)
+                    if local_lengths is None
+                    else local_lengths
+                )
                 attended = self.attention(
                     query,
                     k_cache=staged_key,
@@ -348,7 +365,7 @@ class PreparedErgoAttention:
                 window = self.geometry.window
                 offset = metadata.positions - metadata.starts[metadata.requests]
                 slots = torch.where(
-                    (metadata.positions >= 0) & (offset < counts[metadata.requests]),
+                    (metadata.positions >= 0) & (offset >= 0) & (offset < counts[metadata.requests]),
                     metadata.state_rows[metadata.requests] * window + metadata.positions.remainder(window),
                     -1,
                 )

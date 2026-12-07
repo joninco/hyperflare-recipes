@@ -89,11 +89,9 @@ class PreparedErgoDecoder:
         cos_sin_cache: torch.Tensor,
         router_workspace=None,
         router_handles: dict[int, int] | None = None,
-        lookahead_router_workspace=None,
         aux_stream_handle: int = 0,
         compute_sm_count: int = 0,
         scoring=None,
-        urgent_lookahead: bool = False,
     ):
         del tables
         self.weights = weights
@@ -148,11 +146,6 @@ class PreparedErgoDecoder:
                         g0.window,
                     )
                     self._local_pos_by_layer = {li: pos for pos, li in enumerate(local_indices)}
-        mover_layer_index = (
-            {id(tier): m_idx for m_idx, (tier, _) in enumerate(weights.mover.layers)}
-            if weights.mover is not None
-            else {}
-        )
         for idx, lw in enumerate(weights.layers):
             attn = PreparedErgoAttention(
                 idx,
@@ -187,34 +180,6 @@ class PreparedErgoDecoder:
                     workspace=workspace,
                 )
             else:
-                lookahead_targets = []
-                if urgent_lookahead:
-                    for offset, max_u in ((1, 1), (2, 1)):
-                        if idx + offset >= num_layers:
-                            continue
-                        next_lw = weights.layers[idx + offset]
-                        next_exp = next_lw.experts
-                        next_tier = None if next_exp is None else next_exp.host_tier
-                        pb = None if next_tier is None else getattr(next_tier, "predictor_binding", None)
-                        target_layer = mover_layer_index.get(id(next_tier)) if next_tier is not None else None
-                        if (
-                            next_tier is not None
-                            and pb is not None
-                            and target_layer is not None
-                            and getattr(next_tier, "indirection", False)
-                        ):
-                            lookahead_targets.append(
-                                (
-                                    next_lw.gate_weight,
-                                    next_lw.router_bias,
-                                    next_exp.expert_map.view(-1, 1),
-                                    next_tier.live_slot_map,
-                                    pb.queue_header,
-                                    target_layer,
-                                    next_tier.rows,
-                                    max_u,
-                                )
-                            )
                 ffn = PreparedErgoMoE(
                     lw,
                     c,
@@ -224,10 +189,8 @@ class PreparedErgoDecoder:
                     name=f"{name}.layer{idx}.ffn",
                     workspace=workspace,
                     router_workspace=router_workspace,
-                    lookahead_router_workspace=lookahead_router_workspace,
                     router_handle=router_handle,
                     compute_sm_count=compute_sm_count,
-                    lookahead_targets=tuple(lookahead_targets),
                     aux_stream_handle=aux_stream_handle,
                 )
             next_weight = weights.layers[idx + 1].attention_norm if idx + 1 < num_layers else weights.norm
@@ -337,7 +300,7 @@ class PreparedErgoDecoder:
                 -1,
             )
         else:
-            local_lengths = metadata.starts.clamp(max=window).int() + metadata.lengths
+            local_lengths = torch.where(metadata.lengths > 0, metadata.starts.clamp(max=window).int() + metadata.lengths, 0)
 
         auxiliary_accum = None
         verify_k = verify_v = None
@@ -410,7 +373,7 @@ class PreparedErgoDecoder:
         window = self.weights.config.local_attention_window
         offset = metadata.positions - metadata.starts[metadata.requests]
         commit_slots = torch.where(
-            (metadata.positions >= 0) & (offset < counts[metadata.requests]),
+            (metadata.positions >= 0) & (offset >= 0) & (offset < counts[metadata.requests]),
             metadata.state_rows[metadata.requests] * window + metadata.positions.remainder(window),
             -1,
         )
