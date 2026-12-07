@@ -633,11 +633,14 @@ use the same prepared model graphs; the flag selects table storage only.
 The `qwen4_35b` recipe prepares `Qwen4MoeForConditionalGeneration` checkpoints
 with 40 decoder layers (30 Gated DeltaNet and 10 QSA), hidden width 2,048,
 256 routed experts (top-8 active), one MTP draft layer, and a 160M-row layer-1
-PLE table. Single-GPU TP1 deployment on NVIDIA DGX Spark (GB10, SM121) is
-supported across three pinned checkpoints; MXFP8 routed experts in
-`qwen4-35b-a3b-mxfp8` and `qwen4-35b-a3b-hybrid` require SM120/121 (only
-all-NVFP4 `qwen4-35b-a3b` targets SM103), and TP2, TP4, SM120, and SM103 are
-not yet hardware-validated:
+PLE table. Single-GPU TP1 deployment on NVIDIA DGX Spark (GB10, SM121) targets
+three pinned checkpoints; MXFP8 routed experts in `qwen4-35b-a3b-mxfp8` and
+`qwen4-35b-a3b-hybrid` require SM120/121 (only all-NVFP4 `qwen4-35b-a3b`
+targets SM103). The TP1 SM121 serving KV headroom figures below were measured
+against pre-rebase pins (`flare-heliopause` `7e8da3b6`, `flashinfer`
+`3c5c7b14`); re-verification against current `uv.lock` pins (`b5ab8eb8` /
+`2041c6c4`) is pending, and TP2, TP4, SM120, and SM103 are not yet
+hardware-validated:
 
 - `qwen4-35b-a3b` selects `local-inference-lab/Qwen4-35B-A3B-NVFP4`: calibrated
   NVFP4 routed experts, MXFP8 GDN/QSA projections, calibrated FP8 KV cache

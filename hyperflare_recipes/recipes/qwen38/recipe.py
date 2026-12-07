@@ -427,7 +427,9 @@ QWEN4_35B_RECIPE = Recipe(
                 "presence_penalty": SamplingRange(0., 1.5)},
     ),
     checkpoints=(
-        Checkpoint(
+        # stored_bytes - device_bytes equals the offloaded PLE table (19.1 GiB FP8 or 10.7 GiB NVFP4);
+        # draft_bytes reflects fused 3D BF16 MTP routed experts + non-expert MTP weights.
+        Qwen38Checkpoint(
             alias="qwen4-35b-a3b",
             repository="local-inference-lab/Qwen4-35B-A3B-NVFP4",
             revision="42496ec4a707b56858943534cf3cd5b5aab93f15",
@@ -436,9 +438,15 @@ QWEN4_35B_RECIPE = Recipe(
             device_bytes=25_141_450_314,
             draft_bytes=1_717_249_536,
             expansion_bytes=0,
-            scale_compressed_device_bytes={"csf": 25_141_450_314 - 805_306_368},
+            scale_compressed_device_bytes={
+                "csf": 25_141_450_314
+                - QWEN4_35B_GEOMETRY.routed_expert_scale_bytes
+                * _CSF_ESTIMATED_SCALE_SAVING_NUM
+                // _CSF_ESTIMATED_SCALE_SAVING_DEN,
+            },
+            bf16_mtp_experts=True,
         ),
-        Checkpoint(
+        Qwen38Checkpoint(
             alias="qwen4-35b-a3b-mxfp8",
             repository="eidonix/Qwen4-35B-A3B-MXFP8",
             revision="f1feaf4809b74ff9cb0e1db87f6946a115f4b3d5",
@@ -447,8 +455,9 @@ QWEN4_35B_RECIPE = Recipe(
             device_bytes=40_260_335_026,
             draft_bytes=1_717_249_536,
             expansion_bytes=0,
+            bf16_mtp_experts=True,
         ),
-        Checkpoint(
+        Qwen38Checkpoint(
             alias="qwen4-35b-a3b-hybrid",
             repository="eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid",
             revision="4590c68c1b492faeb5385458e517aa9746225192",
@@ -457,6 +466,7 @@ QWEN4_35B_RECIPE = Recipe(
             device_bytes=29_696_407_660,
             draft_bytes=1_717_249_536,
             expansion_bytes=0,
+            bf16_mtp_experts=True,
         ),
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,

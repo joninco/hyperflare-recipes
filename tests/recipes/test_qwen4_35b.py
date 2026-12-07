@@ -240,6 +240,32 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypa
     assert qwen_moe.QwenMoeWeights.load(loader_fallback, 0).experts_a4_prefill is False
     assert qwen_moe.QwenMoeWeights.load(loader_fallback, 16).experts_a4_prefill is True
 
+    # On SM120 TP2, MXFP8 layers (layer > 0, experts_a4_prefill=False) must not load shared_replicated,
+    # whereas NVFP4 A16 layers (experts_a4_prefill=True) do.
+    replicated_calls = []
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    monkeypatch.setattr(qwen_moe.SharedExpertWeights, "load", classmethod(lambda cls, _l, _layer: SimpleNamespace(gate="g")))
+    monkeypatch.setattr(
+        qwen_moe.SharedExpertWeights,
+        "load_replicated",
+        classmethod(lambda cls, _l, layer, *, gate=None: replicated_calls.append(layer) or "rep"),
+    )
+    prepared_sm120 = {
+        4: SimpleNamespace(plan=SimpleNamespace(activation=SimpleNamespace(a4_prefill=False))),
+        16: SimpleNamespace(plan=SimpleNamespace(activation=SimpleNamespace(a4_prefill=True))),
+    }
+    loader_sm120_tp2 = SimpleNamespace(
+        force_moe_decode_a16=True,
+        device=torch.device("cuda", 0),
+        shard=SimpleNamespace(world_size=2),
+        quantization={},
+        load_tensor=lambda _name: torch.zeros(1),
+        load_experts=lambda layer, scale_scratch=None: prepared_sm120[layer],
+    )
+    assert qwen_moe.QwenMoeWeights.load(loader_sm120_tp2, 4).shared_replicated is None
+    assert qwen_moe.QwenMoeWeights.load(loader_sm120_tp2, 16).shared_replicated == "rep"
+    assert replicated_calls == [16]
+
 
 def test_load_experts_rejects_expert_scale_compression_on_mxfp8_layer() -> None:
     from hyperflare_recipes.components.parallel import TensorParallelShard
