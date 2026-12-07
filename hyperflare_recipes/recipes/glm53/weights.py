@@ -219,6 +219,11 @@ class GlmWeightLoader(DirectWeightLoader):
         ]).squeeze(1)
         return result
 
+    def _a4_prefill_enabled(self) -> bool:
+        from hyperflare_recipes.components.sm103 import is_sm103
+
+        return self.expert_activation == "a16" and not is_sm103(self.device)
+
     def load_mlp(self, layer, *, scale_scratch=None, tiered_packer=None):
         prefix = self._layer(layer) + ".mlp"
         if layer < 3:
@@ -251,7 +256,7 @@ class GlmWeightLoader(DirectWeightLoader):
             correction,
             experts,
             shared,
-            experts_a4_prefill=csf and self.expert_activation == "a16",
+            experts_a4_prefill=csf and self._a4_prefill_enabled(),
         )
 
     def load_experts(self, layer, *, expert_ids=None, scale_scratch=None):
@@ -278,7 +283,7 @@ class GlmWeightLoader(DirectWeightLoader):
             prefixes, hidden_size=4096, intermediate_size=2048, intermediate_range=extent,
             scale_vectors=_expert_scales(self._sources, prefixes), scale_scratch=scale_scratch,
             swiglu_limit=10.0, activation_mode=self.expert_activation,
-            a4_prefill=True if self.expert_activation == "a16" else None,
+            a4_prefill=True if self._a4_prefill_enabled() else None,
         )
 
     def needs_expert_scale_scratch(self, num_layers, *, mtp=False):
