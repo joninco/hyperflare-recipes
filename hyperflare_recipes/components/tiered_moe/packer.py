@@ -424,6 +424,7 @@ class ExpertSlabLayout:
     template_impl_plan: Any
     template_impl_type: type
     template_rep_spec: _RepresentationSpec | None = None
+    template_a4_prefill_scales: bool = False
 
 
 @weight_container(("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"))
@@ -669,6 +670,7 @@ class TieredExpertExtentPacker:
                 w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
                 template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                 template_rep_spec=rep_spec,
+                template_a4_prefill_scales=bool(getattr(impl, "a4_prefill_scales", False)),
             )
             self._reuse_existing = self._check_existing(self.layout)
 

@@ -187,7 +187,7 @@ def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monke
     monkeypatch.setattr(PreparedTieredRoutedExperts, "__init__", _fake_init)
     inst = PreparedRoutedExperts(
         source, scales, ids, weights, output, session="sess", name="l2.experts",
-        workspace="ws", a4_prefill=True, reserve_sms=2,
+        workspace="ws", a4_prefill=True, a4_prefill_terms=2, reserve_sms=2,
     )
     assert isinstance(inst, PreparedTieredRoutedExperts)
     assert captured["rt"] is fake_rt
@@ -196,7 +196,158 @@ def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monke
     assert captured["kwargs"]["name"] == "l2.experts"
     assert captured["kwargs"]["workspace"] == "ws"
     assert captured["kwargs"]["a4_prefill"] is True
+    assert captured["kwargs"]["a4_prefill_terms"] == 2
     assert captured["kwargs"]["reserve_sms"] == 2
+
+
+def test_prepared_tiered_routed_experts_validates_and_forwards_a4_prefill_terms(tmp_path, monkeypatch):
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+
+    staged_calls = []
+    monkeypatch.setattr(
+        experts_mod,
+        "PreparedRoutedExperts",
+        lambda *a, **kw: staged_calls.append(kw) or SimpleNamespace(plan="stub_plan"),
+    )
+    cfg = TieredMoeConfig(
+        num_layers=2,
+        num_experts=64,
+        hidden_size=64,
+        intermediate_size=32,
+        top_k=4,
+        extents_dir=tmp_path / "extents",
+        predictor_mode="none",
+        s_active_decode=16,
+        s_active_prefill=32,
+    )
+    rt = SimpleNamespace(
+        stream_handle=0,
+        layout=SimpleNamespace(slab_bytes=4096, b_w1=1024, b_w2=1024, b_w1s=512, b_w2s=512),
+        config=cfg,
+        layer_scales=(_dummy_scales(layer=0), _dummy_scales(layer=1)),
+        horizons_for_layer=lambda _layer: (-1, -1),
+        router_weights=(),
+        router_biases=(),
+        staged_experts_weights=object(),
+    )
+    src = torch.zeros((4, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((4, 4), dtype=torch.int32)
+    wts = torch.ones((4, 4), dtype=torch.float32)
+    out = torch.zeros((4, 64), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="requires a4_prefill=True"):
+        PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out,
+            session=SimpleNamespace(), name="tiered.bad", a4_prefill=False, a4_prefill_terms=2,
+        )
+    with pytest.raises(TypeError, match="integer"):
+        PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out,
+            session=SimpleNamespace(), name="tiered.bool", a4_prefill=True, a4_prefill_terms=True,
+        )
+    with pytest.raises(ValueError, match="1 or 2"):
+        PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out,
+            session=SimpleNamespace(), name="tiered.range", a4_prefill=True, a4_prefill_terms=3,
+        )
+
+    PreparedTieredRoutedExperts(
+        src, rt, 0, ids, wts, out,
+        session=SimpleNamespace(), name="tiered.ok", a4_prefill=True, a4_prefill_terms=2,
+    )
+    assert staged_calls[-1]["a4_prefill"] is True
+    assert staged_calls[-1]["a4_prefill_terms"] == 2
+
+
+def test_tiered_staging_preserves_a4_prefill_scales_capability(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    @dataclass(frozen=True)
+    class _FakeGeom:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeImplPlan:
+        num_experts: int
+
+    @dataclass(frozen=True)
+    class _FakeOuterPlan:
+        geometry: _FakeGeom
+        _impl: _FakeImplPlan
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        plan: _FakeImplPlan
+        a1_gscale: torch.Tensor
+        w1_fp4: torch.Tensor
+        w1_blockscale: torch.Tensor
+        w1_alphas: torch.Tensor
+        a2_gscale: torch.Tensor
+        w2_fp4: torch.Tensor
+        w2_blockscale: torch.Tensor
+        w2_alphas: torch.Tensor
+        representation: object = None
+        nvfp4_csf: object = None
+        a4_prefill_scales: bool = False
+
+    monkeypatch.setattr(packer_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(packer_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(runtime_mod, "persistent_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device))
+    monkeypatch.setattr(runtime_mod, "persistent_copy", lambda t: t.clone())
+    monkeypatch.setattr(runtime_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(
+        runtime_mod.fused_moe,
+        "PreparedExperts",
+        lambda *, plan, _impl: SimpleNamespace(plan=plan, _impl=_impl),
+    )
+
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=2,
+        hidden_size=64,
+        intermediate_size=32,
+        top_k=1,
+        extents_dir=tmp_path / "extents",
+        predictor_mode="none",
+        s_active_decode=2,
+        s_active_prefill=2,
+    )
+    packer = packer_mod.TieredExpertExtentPacker(cfg)
+    impl_plan = _FakeImplPlan(num_experts=2)
+    outer_plan = _FakeOuterPlan(geometry=_FakeGeom(num_experts=2), _impl=impl_plan)
+    src_impl = _FakeImpl(
+        plan=impl_plan,
+        a1_gscale=torch.ones(2),
+        w1_fp4=torch.zeros((2, 64, 32), dtype=torch.uint8),
+        w1_blockscale=torch.zeros((2, 64, 4), dtype=torch.uint8),
+        w1_alphas=torch.ones(2),
+        a2_gscale=torch.ones(2),
+        w2_fp4=torch.zeros((2, 64, 16), dtype=torch.uint8),
+        w2_blockscale=torch.zeros((2, 64, 2), dtype=torch.uint8),
+        w2_alphas=torch.ones(2),
+        a4_prefill_scales=True,
+    )
+    prepared = SimpleNamespace(
+        plan=outer_plan,
+        _impl=src_impl,
+        num_experts=2,
+        hidden_size=64,
+        intermediate_size=32,
+    )
+    packer.ingest_layer(0, prepared, device=torch.device("cpu"))
+    assert packer.layout is not None
+    assert packer.layout.template_a4_prefill_scales is True
+
+    rt = runtime_mod.TieredMoeRuntime.__new__(runtime_mod.TieredMoeRuntime)
+    rt.config = cfg
+    rt.layout = packer.layout
+    rt.device = torch.device("cpu")
+    rt.staged_experts_weights = None
+    staged = rt.ensure_staging()
+    assert staged._impl.a4_prefill_scales is True
 
 
 def test_prepared_tiered_routed_experts_selects_tiled_prefill_against_s_active_decode(tmp_path, monkeypatch):

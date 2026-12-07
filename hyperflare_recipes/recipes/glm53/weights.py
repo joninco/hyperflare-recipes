@@ -278,6 +278,7 @@ class GlmWeightLoader(DirectWeightLoader):
             prefixes, hidden_size=4096, intermediate_size=2048, intermediate_range=extent,
             scale_vectors=_expert_scales(self._sources, prefixes), scale_scratch=scale_scratch,
             swiglu_limit=10.0, activation_mode=self.expert_activation,
+            a4_prefill=True if self.expert_activation == "a16" else None,
         )
 
     def needs_expert_scale_scratch(self, num_layers, *, mtp=False):
