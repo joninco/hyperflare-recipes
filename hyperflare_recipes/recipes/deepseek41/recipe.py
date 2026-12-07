@@ -162,7 +162,9 @@ class DeepSeek41Parameters(RecipeParameters):
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         if not self.tiered_moe_offload.enabled:
-            sizes = tuple(size for size in sizes if size != 2)
+            sm103_single = world_sizes == (1,) and any(gpu.capability == (10, 3) for gpu in context.gpus)
+            if not sm103_single:
+                sizes = tuple(size for size in sizes if size not in (1, 2))
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_vocab)
@@ -298,6 +300,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
         sm103=getattr(plan, "sm103", None),
+        lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
     )
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
@@ -317,10 +320,10 @@ RECIPE = Recipe(
     usage=usage,
     speculative_methods=MappingProxyType({
         "dspark": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)
+            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (1, 2, 3, 4, 6)
         }), draft_bytes=7_932_874_632),
         "dfly2": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6)
+            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (1, 2, 3, 4, 6)
         }), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False),
     }),
     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
@@ -361,6 +364,6 @@ RECIPE = Recipe(
     ),
     max_images=4,
     image_bytes=32 << 20,
-    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
-    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
+    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (1, 2, 3, 4, 6)}),
+    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (1, 2, 3, 4, 6)}),
 )

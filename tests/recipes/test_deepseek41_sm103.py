@@ -218,6 +218,7 @@ def test_planning_counts_native_experts_and_physical_cache_layout(options, snaps
     from hyperflare_recipes.recipes.deepseek41.config import ModelConfig
     from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
     from hyperflare_recipes.recipes.deepseek41.sm103 import _reference_cache_costs
+    from ignition.parameters import ParameterContext
 
     if not drafting:
         options = replace(options, placements=options.placements[:40])
@@ -237,7 +238,9 @@ def test_planning_counts_native_experts_and_physical_cache_layout(options, snaps
     assert costs.state_row_bytes == expected_row
     assert costs.page_bytes == expected_page
     assert costs.graph_bytes == (8 << 30) + (3 * 224 * 18_800_640 if staging else 0)
-    assert 1 not in RECIPE.ranks  # Explicit placement must not change ordinary TP admission.
+    # Explicit SM103 placement must not mutate ordinary recipe costs or non-offload TP admission.
+    assert RECIPE.ranks[1] != costs
+    assert 1 not in RECIPE.parameters.filter_world_sizes(tuple(RECIPE.ranks), ParameterContext())
 
 
 @pytest.mark.parametrize("staging", [False, True])

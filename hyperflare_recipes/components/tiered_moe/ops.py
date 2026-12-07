@@ -57,22 +57,55 @@ def _kernel_mod(cache_dir: str):
     return init_tiered_kernel(Path(cache_dir))
 
 
-# State list layout (22 tensors, all persistent on CUDA):
+# State list layout (29 tensors, all persistent on CUDA):
 #   [0] control, [1] dev_comp, [2] dir_meta,
 #   [3] vram_slot, [4] ram_slot,
 #   [5] inflight_slot, [6] inflight_is_bypass, [7] inflight_comp, [8] inflight_cookie,
 #   [9] ram_inflight_slot, [10] ram_inflight_comp, [11] ram_inflight_cookie,
 #   [12] admit_score,
 #   [13] vram_owner, [14] vram_last_use, [15] vram_pin_step, [16] vram_slot_comp, [17] vram_slot_cookie,
-#   [18] ram_owner, [19] ram_last_use, [20] ram_slot_comp, [21] ram_slot_cookie
+#   [18] ram_owner, [19] ram_last_use, [20] ram_slot_comp, [21] ram_slot_cookie,
+#   [22] vram_slot_n_cmds, [23] ram_slot_n_cmds, [24] inflight_n_cmds, [25] ram_inflight_n_cmds,
+#   [26] ram_slot_format, [27] vram_slot_needs_unpack, [28] comp_slot_expected
 #
-# state_reads removes index [2] (dir_meta), yielding 21 tensors indexed [0..20].
+# state_reads removes index [2] (dir_meta), yielding 28 tensors indexed [0..27]
+# (or 21 tensors indexed [0..20] for legacy single-extent callers).
 #
-# Active scratch list layout (5 tensors):
-#   [0] active_count, [1] active_expert_ids, [2] gather_src_slots, [3] wait_comp_slots, [4] wait_cookies
+# Active scratch list layout (6 tensors):
+#   [0] active_count, [1] active_expert_ids, [2] gather_src_slots,
+#   [3] wait_comp_slots, [4] wait_cookies, [5] wait_n_cmds
 #
 # Staging list layout (8 tensors):
 #   [0] stg_w1, [1] stg_w2, [2] stg_w1s, [3] stg_w2s, [4] stg_a1g, [5] stg_w1a, [6] stg_a2g, [7] stg_w2a
+
+
+def _canonical_state_reads(
+    state_reads: list[torch.Tensor],
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    comp_expected = state_reads[27] if len(state_reads) >= 28 else None
+    if len(state_reads) >= 27:
+        return (
+            state_reads[21],
+            state_reads[22],
+            state_reads[23],
+            state_reads[24],
+            state_reads[25],
+            state_reads[26],
+            comp_expected,
+        )
+    return (None, None, None, None, None, None, comp_expected)
+
+
+def _wait_n_cmds_read(active_reads: list[torch.Tensor]) -> torch.Tensor | None:
+    return active_reads[4] if len(active_reads) >= 5 else None
 
 
 @torch.library.custom_op(
@@ -95,7 +128,11 @@ def _op_demand_and_remap(
     tile_start: int,
     tile_end: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
@@ -108,6 +145,8 @@ def _op_demand_and_remap(
         out_local_ids, out_weights,
         active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
         layer, num_experts, s_active, tile_start, tile_end,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
     )
 
 
@@ -115,6 +154,7 @@ def _op_demand_and_remap(
 def _fake_demand_and_remap(
     dir_meta, state_reads, active_count, active_reads, route_ids, route_weights, num_valid_tokens,
     out_local_ids, out_weights, layer, num_experts, s_active, tile_start, tile_end, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
@@ -139,7 +179,11 @@ def _op_demand_and_wait(
     tile_start: int,
     tile_end: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_demand_and_wait(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
@@ -152,6 +196,8 @@ def _op_demand_and_wait(
         out_local_ids, out_weights,
         active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
         layer, num_experts, s_active, tile_start, tile_end,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, _wait_n_cmds_read(active_reads),
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
     )
 
 
@@ -159,13 +205,14 @@ def _op_demand_and_wait(
 def _fake_demand_and_wait(
     dir_meta, state_reads, active_count, active_reads, route_ids, route_weights, num_valid_tokens,
     out_local_ids, out_weights, layer, num_experts, s_active, tile_start, tile_end, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
 
 @torch.library.custom_op(
     "flare::tiered_moe_tile_prepare",
-    mutates_args=("dir_meta", "active_count", "staging", "out_local_ids", "out_weights"),
+    mutates_args=("dir_meta", "device_pool", "active_count", "staging", "out_local_ids", "out_weights"),
 )
 def _op_tile_prepare(
     dir_meta: torch.Tensor,
@@ -191,7 +238,15 @@ def _op_tile_prepare(
     b_w1s: int,
     b_w2s: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
+    hidden_size: int = 0,
+    i_atom: int = 0,
+    n64_repack: int = 0,
 ) -> None:
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
+    wait_n_cmds = _wait_n_cmds_read(active_reads)
     mod = _kernel_mod(cache_dir)
     mod.tiered_moe_demand_and_remap(
         state_reads[0], state_reads[1], dir_meta,
@@ -205,6 +260,8 @@ def _op_tile_prepare(
         out_local_ids, out_weights,
         active_count, active_reads[0], active_reads[1], active_reads[2], active_reads[3],
         layer, num_experts, s_active, tile_start, tile_end,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, wait_n_cmds,
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
     )
     mod.tiered_moe_wait_and_gather(
         state_reads[0], state_reads[1], dir_meta, device_pool,
@@ -216,6 +273,8 @@ def _op_tile_prepare(
         staging[4], staging[5], staging[6], staging[7],
         layer_scales[0], layer_scales[1], layer_scales[2], layer_scales[3],
         layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, v_unpk, wait_n_cmds,
+        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack,
     )
 
 
@@ -225,6 +284,7 @@ def _fake_tile_prepare(
     route_ids, route_weights, num_valid_tokens, out_local_ids, out_weights,
     layer, num_experts, s_active, tile_start, tile_end,
     slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, hidden_size=0, i_atom=0, n64_repack=0,
 ) -> None:
     pass
 
@@ -254,8 +314,12 @@ def _op_fork_direct_prefetch(
     max_bg_inflight: int,
     auxiliary_stream: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
     del pred_tok, order_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
     pred_nv: torch.Tensor | None = None
     if num_valid_tokens is not None:
@@ -280,6 +344,8 @@ def _op_fork_direct_prefetch(
             w_router_nvme, bias_nvme,
             tl_nvme if w_router_nvme is not None else -1, m_nvme,
             spec_width, is_sigmoid, max_bg_inflight,
+            v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk,
+            atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
         )
 
 
@@ -289,6 +355,7 @@ def _fake_fork_direct_prefetch(
     w_router_dma, bias_dma, w_router_nvme, bias_nvme,
     tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     auxiliary_stream, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
@@ -332,8 +399,12 @@ def _op_fork_predict_shadow_recur(
     top_k_margin: int,
     auxiliary_stream: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
     del order_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
     pred_nv: torch.Tensor | None = None
     if num_valid_tokens is not None:
@@ -369,6 +440,8 @@ def _op_fork_predict_shadow_recur(
             cal_alpha_dma, cal_beta_dma,
             cal_alpha_nvme, cal_beta_nvme,
             use_calibrated, top_k_margin,
+            v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk,
+            atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
         )
 
 
@@ -379,6 +452,7 @@ def _fake_fork_predict_shadow_recur(
     layer, tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     inv_h_scale, gamma_dma, gamma_nvme, cal_alpha_dma, cal_beta_dma, cal_alpha_nvme, cal_beta_nvme,
     use_calibrated, top_k_margin, auxiliary_stream, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
@@ -415,6 +489,9 @@ def _op_fork_predict_shadow_recur_handle(
     top_k_margin: int,
     auxiliary_stream: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
     (
         inv_h_scale,
@@ -427,6 +504,7 @@ def _op_fork_predict_shadow_recur_handle(
         use_calibrated,
     ) = _PRED_PARAMS[int(pred_params_handle)]
     del order_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
     pred_nv: torch.Tensor | None = None
     if num_valid_tokens is not None:
@@ -460,6 +538,8 @@ def _op_fork_predict_shadow_recur_handle(
             cal_alpha_dma, cal_beta_dma,
             cal_alpha_nvme, cal_beta_nvme,
             use_calibrated, top_k_margin,
+            v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk,
+            atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
         )
 
 
@@ -469,6 +549,7 @@ def _fake_fork_predict_shadow_recur_handle(
     order_dep, shared_weights, layer_weights, w_router_dma, bias_dma, w_router_nvme, bias_nvme,
     layer, tl_dma, m_dma, tl_nvme, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     pred_params_handle, top_k_margin, auxiliary_stream, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
@@ -503,7 +584,7 @@ def _fake_join_predict(
 
 @torch.library.custom_op(
     "flare::tiered_moe_wait_and_gather",
-    mutates_args=("dir_meta", "staging", "local_ids_dep"),
+    mutates_args=("dir_meta", "device_pool", "staging", "local_ids_dep"),
 )
 def _op_wait_and_gather(
     dir_meta: torch.Tensor,
@@ -523,8 +604,15 @@ def _op_wait_and_gather(
     b_w1s: int,
     b_w2s: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
+    hidden_size: int = 0,
+    i_atom: int = 0,
+    n64_repack: int = 0,
 ) -> None:
     del local_ids_dep, pred_order_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, v_unpk, _comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_wait_and_gather(
         state_reads[0], state_reads[1], dir_meta, device_pool,
         state_reads[2], state_reads[3], state_reads[4], state_reads[5],
@@ -535,6 +623,8 @@ def _op_wait_and_gather(
         staging[4], staging[5], staging[6], staging[7],
         layer_scales[0], layer_scales[1], layer_scales[2], layer_scales[3],
         layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, v_unpk, _wait_n_cmds_read(active_reads),
+        atoms_per_expert, atom_bytes, sfb_bytes, hidden_size, i_atom, n64_repack,
     )
 
 
@@ -542,6 +632,7 @@ def _op_wait_and_gather(
 def _fake_wait_and_gather(
     dir_meta, state_reads, device_pool, active_count, active_reads, staging, layer_scales, local_ids_dep, pred_order_dep,
     layer, num_experts, slab_bytes, b_w1, b_w2, b_w1s, b_w2s, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0, hidden_size=0, i_atom=0, n64_repack=0,
 ) -> None:
     pass
 
@@ -562,6 +653,7 @@ def _op_wait_only(
     cache_dir: str,
 ) -> None:
     del local_ids_dep, pred_order_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _r_fmt, _v_unpk, _comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_wait_only(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3], state_reads[4], state_reads[5],
@@ -569,6 +661,7 @@ def _op_wait_only(
         state_reads[12], state_reads[15], state_reads[17], state_reads[19],
         active_count, active_reads[0], active_reads[2], active_reads[3],
         layer, num_experts,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, _wait_n_cmds_read(active_reads),
     )
 
 
@@ -601,8 +694,13 @@ def _op_prefill_plan(
     num_experts: int,
     wave_cap: int,
     cache_dir: str,
+    wave_n_cmds: torch.Tensor | None = None,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
     del order_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_prefill_plan(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
@@ -615,6 +713,8 @@ def _op_prefill_plan(
         cold_experts, cold_count,
         wave_slots, wave_comp, wave_cookies, wave_rslots,
         layer, num_experts, wave_cap,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, wave_n_cmds,
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
     )
 
 
@@ -624,6 +724,7 @@ def _fake_prefill_plan(
     slot_map, active_flag, cold_experts, cold_count,
     wave_slots, wave_comp, wave_cookies, wave_rslots,
     layer, num_experts, wave_cap, cache_dir,
+    wave_n_cmds=None, atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
@@ -649,8 +750,13 @@ def _op_prefill_wave_prepare(
     wave_idx: int,
     wave_cap: int,
     cache_dir: str,
+    wave_n_cmds: torch.Tensor | None = None,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
     del order_dep
+    v_ncmds, r_ncmds, inf_ncmds, _rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_prefill_wave_prepare(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[3],
@@ -661,6 +767,8 @@ def _op_prefill_wave_prepare(
         cold_experts, cold_count,
         wave_slots, wave_comp, wave_cookies, wave_rslots,
         layer, num_experts, wave_idx, wave_cap,
+        v_ncmds, r_ncmds, inf_ncmds, r_fmt, v_unpk, wave_n_cmds,
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
     )
 
 
@@ -670,6 +778,7 @@ def _fake_prefill_wave_prepare(
     slot_map, active_flag, cold_experts, cold_count,
     wave_slots, wave_comp, wave_cookies, wave_rslots,
     layer, num_experts, wave_idx, wave_cap, cache_dir,
+    wave_n_cmds=None, atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
@@ -690,8 +799,12 @@ def _op_prefill_prefetch_tile(
     next_tile_start: int,
     next_tile_end: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
     del staging_dep, local_ids_dep
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_prefill_prefetch_tile(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
@@ -701,6 +814,8 @@ def _op_prefill_prefetch_tile(
         state_reads[17], state_reads[18], state_reads[19], state_reads[20],
         route_ids, num_valid_tokens,
         layer, num_experts, next_tile_start, next_tile_end,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk,
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
     )
 
 
@@ -708,6 +823,7 @@ def _op_prefill_prefetch_tile(
 def _fake_prefill_prefetch_tile(
     dir_meta, state_reads, staging_dep, local_ids_dep, route_ids, num_valid_tokens,
     layer, num_experts, next_tile_start, next_tile_end, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass
 
@@ -741,7 +857,11 @@ def _op_embed_prefetch(
     use_calibrated: int,
     top_k_margin: int,
     cache_dir: str,
+    atoms_per_expert: int = 0,
+    atom_bytes: int = 0,
+    sfb_bytes: int = 0,
 ) -> None:
+    v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_embed_prefetch(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
@@ -755,6 +875,8 @@ def _op_embed_prefetch(
         w_router_tgt, bias_tgt,
         target_layer, m_dma, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
         gamma_e, cal_alpha, cal_beta, use_calibrated, top_k_margin,
+        v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk,
+        atoms_per_expert, atom_bytes, sfb_bytes, comp_expected,
     )
 
 
@@ -764,5 +886,6 @@ def _fake_embed_prefetch(
     fc1_w, fc1_b, fc2_w, fc2_b, w_router_tgt, bias_tgt,
     target_layer, m_dma, m_nvme, spec_width, is_sigmoid, max_bg_inflight,
     gamma_e, cal_alpha, cal_beta, use_calibrated, top_k_margin, cache_dir,
+    atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
 ) -> None:
     pass

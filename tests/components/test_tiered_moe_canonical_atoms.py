@@ -1,0 +1,1648 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Unit tests for canonical multi-extent MXFP4 atom packing and multi-TP export variants."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+import struct
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x.moe import fused_moe
+from hyperflare_recipes.components.tiered_moe.packer import (
+    ALIGN_4K,
+    MAX_CANONICAL_ATOMS_PER_EXPERT,
+    ExpertSlabLayout,
+    TieredExpertExtentPacker,
+    TieredMoeConfig,
+    _w4a8_n64_perm_indices,
+    repack_w4a8_weight,
+    unrepack_w4a8_to_logical,
+    unrepack_w4a8_weight,
+)
+from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeAttachment
+from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+from ignition.parameters import ParameterContext, UnifiedExportVariant
+
+
+class _FakeW4A8Value:
+    def __init__(
+        self,
+        *,
+        w13_rp: torch.Tensor,
+        w2_rp: torch.Tensor,
+        w13_sfb: torch.Tensor,
+        w2_sfb: torch.Tensor,
+        num_experts: int,
+        n64_repack: bool,
+        source_format: str = "fp4_e8m0_k32",
+    ) -> None:
+        self.w13_rp = w13_rp
+        self.w2_rp = w2_rp
+        self.w13_sfb = w13_sfb
+        self.w2_sfb = w2_sfb
+        self.num_experts = num_experts
+        self.n64_repack = n64_repack
+        self.source_format = source_format
+
+
+class _FakeW4A8Rep:
+    def __init__(self, *, quant_mode: str, layout: str, value: _FakeW4A8Value) -> None:
+        self.quant_mode = quant_mode
+        self.layout = layout
+        self.value = value
+
+
+class _FakeW4A8Impl:
+    def __init__(
+        self,
+        *,
+        w13_rp: torch.Tensor,
+        w2_rp: torch.Tensor,
+        w13_sfb: torch.Tensor,
+        w2_sfb: torch.Tensor,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        n64_repack: bool,
+        source_format: str = "fp4_e8m0_k32",
+    ) -> None:
+        self.num_experts = num_experts
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.nvfp4_csf = None
+        self.mxfp4_csf = None
+        self.mxfp4_csf_inline = None
+        self.plan = SimpleNamespace(
+            num_experts=num_experts,
+            quant_modes=("w4a8_mx",),
+            source_format=source_format,
+            activation="silu",
+            w13_layout="w13",
+        )
+        self.w1_fp4 = w13_rp
+        self.w2_fp4 = w2_rp
+        self.w1_blockscale = w13_sfb
+        self.w2_blockscale = w2_sfb
+        self.a1_gscale = torch.ones((num_experts,), dtype=torch.float32)
+        self.w1_alphas = torch.ones((num_experts,), dtype=torch.float32)
+        self.a2_gscale = torch.ones((num_experts,), dtype=torch.float32)
+        self.w2_alphas = torch.ones((num_experts,), dtype=torch.float32)
+        self.representation = _FakeW4A8Rep(
+            quant_mode="w4a8_mx",
+            layout="w4a8_qmma",
+            value=_FakeW4A8Value(
+                w13_rp=w13_rp,
+                w2_rp=w2_rp,
+                w13_sfb=w13_sfb,
+                w2_sfb=w2_sfb,
+                num_experts=num_experts,
+                n64_repack=n64_repack,
+                source_format=source_format,
+            ),
+        )
+
+
+def _make_fake_w4a8_prepared(
+    *,
+    w3_u8: torch.Tensor,
+    w1_u8: torch.Tensor,
+    w2_u8: torch.Tensor,
+    w13_sfb: torch.Tensor,
+    w2_sfb: torch.Tensor,
+    hidden_size: int,
+    intermediate_size: int,
+    n64_repack: bool,
+) -> fused_moe.PreparedExperts:
+    num_experts = int(w3_u8.shape[0])
+    w13_logical = torch.cat((w3_u8, w1_u8), dim=1).contiguous()
+    w13_rp = repack_w4a8_weight(
+        w13_logical,
+        size_n=2 * intermediate_size,
+        size_k=hidden_size,
+        n64_repack=n64_repack,
+        group_rows=intermediate_size,
+    )
+    w2_rp = repack_w4a8_weight(
+        w2_u8,
+        size_n=hidden_size,
+        size_k=intermediate_size,
+        n64_repack=n64_repack,
+        group_rows=hidden_size,
+    )
+    impl = _FakeW4A8Impl(
+        w13_rp=w13_rp,
+        w2_rp=w2_rp,
+        w13_sfb=w13_sfb.contiguous(),
+        w2_sfb=w2_sfb.contiguous(),
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        n64_repack=n64_repack,
+    )
+    outer_plan = SimpleNamespace(
+        geometry=SimpleNamespace(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+        ),
+        _impl=impl.plan,
+    )
+    prepared = object.__new__(fused_moe.PreparedExperts)
+    object.__setattr__(prepared, "plan", outer_plan)
+    object.__setattr__(prepared, "_impl", impl)
+    return prepared
+
+
+def _simulate_strided_initializers(
+    specs: tuple,
+    target_buffers: dict[int, tuple[torch.Tensor, int]],
+) -> None:
+    """Apply 2D and 3D ``StridedInitializerSpec`` transfers from segment files into CPU byte buffers."""
+    for spec in specs:
+        seg_bytes = Path(spec.source_path).read_bytes()
+        for field in spec.fields:
+            matched = None
+            for base_addr, (buf, buf_nbytes) in target_buffers.items():
+                if base_addr <= field.address < base_addr + buf_nbytes:
+                    matched = (base_addr, buf)
+                    break
+            assert matched is not None, f"field address {field.address:#x} not found in target buffers"
+            base_addr, buf = matched
+            flat = buf.view(torch.uint8).reshape(-1)
+            rel_dst_base = field.address - base_addr
+            inner_count = int(getattr(field, "inner_count", 1))
+            inner_src_stride = int(getattr(field, "inner_source_stride", 0))
+            inner_dst_stride = int(getattr(field, "inner_destination_stride", 0))
+            for r in range(spec.record_count):
+                rec_src = spec.source_offset + r * spec.record_stride + field.source_offset
+                rec_dst = rel_dst_base + r * field.destination_stride
+                for i in range(inner_count):
+                    src_off = rec_src + i * inner_src_stride
+                    dst_off = rec_dst + i * inner_dst_stride
+                    chunk = seg_bytes[src_off : src_off + field.nbytes]
+                    assert len(chunk) == field.nbytes
+                    flat[dst_off : dst_off + field.nbytes] = torch.frombuffer(
+                        bytearray(chunk), dtype=torch.uint8,
+                    )
+
+
+def _unpack_atoms_reference_cpu(
+    raw_slab: torch.Tensor,
+    *,
+    atoms_per_expert: int,
+    atom_bytes: int,
+    hidden_size: int,
+    i_atom: int,
+    n64_repack: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference implementation matching ``unpack_canonical_w4a8_slot_range`` in ``unpack_w4a8.cuh``."""
+    b_half_atom = i_atom * (hidden_size // 2)
+    b_w2_atom = hidden_size * (i_atom // 2)
+    i_local = atoms_per_expert * i_atom
+    w3_parts = []
+    w1_parts = []
+    w2_parts = []
+    for c in range(atoms_per_expert):
+        atom = raw_slab[c * atom_bytes : (c + 1) * atom_bytes]
+        w3_parts.append(atom[0:b_half_atom].reshape(i_atom, hidden_size // 2))
+        w1_parts.append(atom[b_half_atom : 2 * b_half_atom].reshape(i_atom, hidden_size // 2))
+        w2_parts.append(atom[2 * b_half_atom : 2 * b_half_atom + b_w2_atom].reshape(hidden_size, i_atom // 2))
+    w13_logical = torch.cat((torch.cat(w3_parts, dim=0), torch.cat(w1_parts, dim=0)), dim=0).unsqueeze(0)
+    w2_logical = torch.cat(w2_parts, dim=1).unsqueeze(0)
+    w13_rp = repack_w4a8_weight(
+        w13_logical,
+        size_n=2 * i_local,
+        size_k=hidden_size,
+        n64_repack=n64_repack,
+        group_rows=i_local,
+    )
+    w2_rp = repack_w4a8_weight(
+        w2_logical,
+        size_n=hidden_size,
+        size_k=i_local,
+        n64_repack=n64_repack,
+        group_rows=hidden_size,
+    )
+    return w13_rp.squeeze(0), w2_rp.squeeze(0)
+
+
+def test_unified_export_variants_optional_resident_for_lcm_shards(tmp_path: Path):
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    sm120 = (SimpleNamespace(capability=(12, 0)),)
+    combo = TieredMoeOffloadParameters(
+        enabled=True,
+        offload_only=False,
+        default_predictor_model="deepseek41",
+    )
+    offload_only = replace(combo, offload_only=True)
+    disabled = replace(combo, enabled=False)
+
+    ctx_single = ParameterContext(
+        recipe=RECIPE, world_size=4, gpus=sm120 * 4, command="export", lcm_shards=None,
+    )
+    assert offload_only.unified_export_variants(ctx_single, kernel_cache=tmp_path / "k") is None
+    assert disabled.unified_export_variants(ctx_single, kernel_cache=tmp_path / "k") is None
+
+    single_variants = combo.unified_export_variants(ctx_single, kernel_cache=tmp_path / "k")
+    assert single_variants is not None and len(single_variants) == 2
+    res_single, off_single = single_variants
+    assert isinstance(res_single, UnifiedExportVariant)
+    assert isinstance(off_single, UnifiedExportVariant)
+    assert res_single.label == "resident"
+    assert off_single.label == "offload"
+    assert res_single.optional_on_capacity_error is False
+    assert off_single.optional_on_capacity_error is False
+    assert res_single.group.enabled is False
+    assert off_single.group.enabled is True
+    assert off_single.group.offload_only is True
+    assert res_single.group.extents_dir == off_single.group.extents_dir
+
+    # With lcm_shards set (multi-TP unified export), resident variants opt into capacity-error
+    # skipping while TP1/TP2/TP4 share one canonical extents directory.
+    extents_dirs = set()
+    for world_size in (1, 2, 4):
+        ctx_lcm = ParameterContext(
+            recipe=RECIPE,
+            world_size=world_size,
+            gpus=sm120 * world_size,
+            command="export",
+            lcm_shards=4,
+        )
+        variants = combo.unified_export_variants(ctx_lcm, kernel_cache=tmp_path / "k")
+        assert variants is not None and len(variants) == 2
+        res_v, off_v = variants
+        assert isinstance(res_v, UnifiedExportVariant)
+        assert isinstance(off_v, UnifiedExportVariant)
+        assert res_v.optional_on_capacity_error is True
+        assert off_v.optional_on_capacity_error is False
+        assert res_v.group.extents_dir == off_v.group.extents_dir
+        extents_dirs.add(res_v.group.extents_dir)
+    assert len(extents_dirs) == 1
+
+    # Explicit staging_dir pins the shared extents directory inside the staging tree.
+    staging = tmp_path / "staging"
+    ctx_stage = ParameterContext(
+        recipe=RECIPE, world_size=2, gpus=sm120 * 2, command="export", lcm_shards=4,
+    )
+    res_st, off_st = combo.unified_export_variants(
+        ctx_stage, kernel_cache=tmp_path / "k", staging_dir=staging,
+    )
+    assert res_st.group.extents_dir == str(staging / "tiered-moe-extents")
+    assert off_st.group.extents_dir == str(staging / "tiered-moe-extents")
+    assert res_st.optional_on_capacity_error is True
+    assert off_st.optional_on_capacity_error is False
+
+    # Root ParameterGroup.unified_export_entries propagates optional_on_capacity_error cleanly.
+    root_combo = replace(RECIPE.parameters, tiered_moe_offload=combo)
+    entries_lcm = root_combo.unified_export_entries(ctx_stage, kernel_cache=tmp_path / "k", staging_dir=staging)
+    assert entries_lcm is not None and len(entries_lcm) == 2
+    assert entries_lcm[0].label == "resident" and entries_lcm[0].optional_on_capacity_error is True
+    assert entries_lcm[1].label == "offload" and entries_lcm[1].optional_on_capacity_error is False
+    plan_lcm = root_combo.unified_export_plan(ctx_stage, kernel_cache=tmp_path / "k", staging_dir=staging)
+    assert plan_lcm is not None and len(plan_lcm) == 2
+    assert plan_lcm[0][0] == "resident" and plan_lcm[1][0] == "offload"
+
+
+@pytest.mark.parametrize(
+    ("hidden_size", "intermediate_size", "n64_repack"),
+    [
+        (256, 256, False),
+        (256, 512, False),
+        (256, 128, True),
+        (256, 256, True),
+        (512, 576, True),
+    ],
+)
+def test_w4a8_repack_unrepack_roundtrip_and_cuda_formula_equivalence(
+    hidden_size: int, intermediate_size: int, n64_repack: bool,
+):
+    from flashinfer.experimental.b12x.moe.fused_moe._impl import (
+        _copy_qweight_to_w4a8_rp_inplace,
+        _w4a8_rp_shape,
+    )
+
+    gen = torch.Generator().manual_seed(1234 + intermediate_size + int(n64_repack))
+    E = 2
+    w3_u8 = torch.randint(0, 256, (E, intermediate_size, hidden_size // 2), dtype=torch.uint8, generator=gen)
+    w1_u8 = torch.randint(0, 256, (E, intermediate_size, hidden_size // 2), dtype=torch.uint8, generator=gen)
+    w2_u8 = torch.randint(0, 256, (E, hidden_size, intermediate_size // 2), dtype=torch.uint8, generator=gen)
+
+    w13_logical = torch.cat((w3_u8, w1_u8), dim=1).contiguous()
+    w13_rp = repack_w4a8_weight(
+        w13_logical,
+        size_n=2 * intermediate_size,
+        size_k=hidden_size,
+        n64_repack=n64_repack,
+        group_rows=intermediate_size,
+    )
+    w2_rp = repack_w4a8_weight(
+        w2_u8,
+        size_n=hidden_size,
+        size_k=intermediate_size,
+        n64_repack=n64_repack,
+        group_rows=hidden_size,
+    )
+    if not n64_repack:
+        assert tuple(w13_rp.shape) == (E, *_w4a8_rp_shape(2 * intermediate_size, hidden_size))
+        assert tuple(w2_rp.shape) == (E, *_w4a8_rp_shape(hidden_size, intermediate_size))
+        # Cross-check against b12x's own CPU reference repacker bit-for-bit.
+        ref_w13 = torch.empty_like(w13_rp)
+        ref_w2 = torch.empty_like(w2_rp)
+        for e in range(E):
+            _copy_qweight_to_w4a8_rp_inplace(
+                ref_w13[e],
+                w13_logical[e].view(torch.int32).reshape(2 * intermediate_size, hidden_size // 8),
+                size_k=hidden_size,
+                size_n=2 * intermediate_size,
+            )
+            _copy_qweight_to_w4a8_rp_inplace(
+                ref_w2[e],
+                w2_u8[e].view(torch.int32).reshape(hidden_size, intermediate_size // 8),
+                size_k=intermediate_size,
+                size_n=hidden_size,
+            )
+        assert torch.equal(w13_rp, ref_w13)
+        assert torch.equal(w2_rp, ref_w2)
+
+    rec_w3, rec_w1, rec_w2 = unrepack_w4a8_to_logical(
+        w13_rp,
+        w2_rp,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        n64_repack=n64_repack,
+    )
+    assert torch.equal(rec_w3, w3_u8)
+    assert torch.equal(rec_w1, w1_u8)
+    assert torch.equal(rec_w2, w2_u8)
+
+    # Verify element-by-element agreement with the exact index arithmetic used in unpack_w4a8.cuh.
+    if n64_repack:
+        for logical_m, repacked_m, rows, g_rows, size_k in (
+            (w13_logical[0], w13_rp[0], 2 * intermediate_size, intermediate_size, hidden_size),
+            (w2_u8[0], w2_rp[0], hidden_size, hidden_size, intermediate_size),
+        ):
+            q_cols = size_k // 8
+            src_i32 = logical_m.view(torch.int32).reshape(rows, q_cols)
+            dst_flat = repacked_m.reshape(-1)
+            group_words = g_rows * q_cols
+            full_n_tiles = g_rows // 128
+            full_n_words = full_n_tiles * 128 * q_cols
+            full_k_tiles = q_cols // 16
+            sample_indices = sorted(
+                {
+                    0,
+                    1,
+                    31,
+                    32,
+                    127,
+                    128,
+                    511,
+                    1024,
+                    2047,
+                    2048,
+                    min(dst_flat.numel() - 1, full_n_words),
+                    min(dst_flat.numel() - 1, group_words),
+                    dst_flat.numel() - 1,
+                }
+            )
+            for idx in sample_indices:
+                group = idx // group_words
+                group_local = idx - group * group_words
+                if (g_rows % 128) != 0 and group_local >= full_n_words:
+                    nt = full_n_tiles
+                    n_rows = g_rows % 128
+                    within_n = group_local - full_n_words
+                else:
+                    nt = group_local // (128 * q_cols)
+                    n_rows = 128
+                    within_n = group_local - nt * 128 * q_cols
+                full_k_words = full_k_tiles * n_rows * 16
+                if (q_cols % 16) != 0 and within_n >= full_k_words:
+                    kt = full_k_tiles
+                    within_kt = within_n - full_k_words
+                else:
+                    kt = within_n // (n_rows * 16)
+                    within_kt = within_n - kt * n_rows * 16
+                n32_count = n_rows // 32
+                k32 = within_kt // (n32_count * 128)
+                within_k32 = within_kt - k32 * n32_count * 128
+                n32 = within_k32 // 128
+                inner = within_k32 - n32 * 128
+                n8 = inner & 3
+                combined = inner >> 2
+                cgrp = combined & 3
+                r8 = combined >> 2
+                row = group * g_rows + nt * 128 + n32 * 32 + n8 * 8 + r8
+                col = kt * 16 + k32 * 4 + cgrp
+                assert int(dst_flat[idx].item()) == int(src_i32[row, col].item())
+    else:
+        q_cols = hidden_size // 8
+        src_i32 = w13_logical[0].view(torch.int32).reshape(2 * intermediate_size, q_cols)
+        dst_flat = w13_rp[0].reshape(-1)
+        nt = (2 * intermediate_size) // 256
+        kt = hidden_size // 128
+        for idx in (0, 1, 15, 31, 128, 511, 4095, 4096, dst_flat.numel() - 1):
+            in_tile = idx & 4095
+            tile_id = idx >> 12
+            k_t = tile_id % kt
+            n_t = tile_id // kt
+            assert n_t < nt
+            n8i = in_tile & 3
+            tmp = in_tile >> 2
+            combined = tmp & 31
+            cgrp = combined & 3
+            r8 = combined >> 2
+            tmp >>= 5
+            n8c = tmp & 7
+            k32 = tmp >> 3
+            row = n_t * 256 + n8c * 32 + n8i * 8 + r8
+            col = k_t * 16 + k32 * 4 + cgrp
+            assert int(dst_flat[idx].item()) == int(src_i32[row, col].item())
+
+
+def test_canonical_multi_extent_packing_across_tp4_tp2_tp1_and_manifest_reuse(tmp_path: Path):
+    L, E = 3, 4
+    H, I_full, M = 256, 512, 4
+    I_atom = I_full // M  # 128
+    b_half_atom = I_atom * (H // 2)  # 16384
+    b_w2_atom = H * (I_atom // 2)  # 16384
+    atom_bytes = 2 * b_half_atom + b_w2_atom  # 49152 == 12 * 4 KiB
+    assert atom_bytes % ALIGN_4K == 0
+
+    gen = torch.Generator().manual_seed(2026)
+    # Full logical checkpoint weights for L layers.
+    full_layers = [
+        (
+            torch.randint(0, 256, (E, I_full, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, I_full, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, H, I_full // 2), dtype=torch.uint8, generator=gen),
+        )
+        for _ in range(L)
+    ]
+
+    def _sfb_for_shard(layer_idx: int, world_size: int, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+        I_local = I_full // world_size
+        g = torch.Generator().manual_seed(9000 + layer_idx * 31 + world_size * 7 + rank)
+        w13_sfb = torch.randint(1, 200, (E, 2 * I_local, H // 32), dtype=torch.uint8, generator=g)
+        w2_sfb = torch.randint(1, 200, (E, H, I_local // 32), dtype=torch.uint8, generator=g)
+        return w13_sfb, w2_sfb
+
+    def _shard_logical(layer_idx: int, world_size: int, rank: int):
+        w3_full, w1_full, w2_full = full_layers[layer_idx]
+        I_local = I_full // world_size
+        r0, r1 = rank * I_local, (rank + 1) * I_local
+        return (
+            w3_full[:, r0:r1, :].contiguous(),
+            w1_full[:, r0:r1, :].contiguous(),
+            w2_full[:, :, r0 // 2 : r1 // 2].contiguous(),
+        )
+
+    base_dir = tmp_path / "shared_extents"
+    # Force multi-segment splits across layer boundaries (5 recs/seg -> [5, 5, 2] for 12 total recs).
+    max_seg_bytes = 5 * atom_bytes
+
+    # Step 1: Pack TP4 ranks 0..3 (ranks 0..1 resident via unrepack fallback; ranks 2..3 offload via logical_loader).
+    tp4_packers: list[TieredExpertExtentPacker] = []
+    for rank in range(4):
+        cfg = TieredMoeConfig(
+            num_layers=L,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I_full // 4,
+            top_k=2,
+            extents_dir=base_dir / f"tp4_rank{rank}",
+            predictor_mode="none",
+            rank=rank,
+            world_size=4,
+            lcm_shards=M,
+            shared_base_dir=base_dir,
+            model_tag="deepseek41",
+            checkpoint_key="deadbeef12345678",
+        )
+        packer = TieredExpertExtentPacker(cfg, canonical_segment_max_bytes=max_seg_bytes)
+        for l in range(L):
+            w3_s, w1_s, w2_s = _shard_logical(l, 4, rank)
+            w13_sfb, w2_sfb = _sfb_for_shard(l, 4, rank)
+            prepared = _make_fake_w4a8_prepared(
+                w3_u8=w3_s,
+                w1_u8=w1_s,
+                w2_u8=w2_s,
+                w13_sfb=w13_sfb,
+                w2_sfb=w2_sfb,
+                hidden_size=H,
+                intermediate_size=I_full // 4,
+                n64_repack=True,
+            )
+            if rank < 2:
+                packer.attach_resident_layer(l, prepared)
+            else:
+                packer.load_or_ingest(
+                    l,
+                    lambda p=prepared: p,
+                    device=torch.device("cpu"),
+                    logical_loader=lambda l=l, r=rank: _shard_logical(l, 4, r),
+                )
+        dir_path, seg_paths, layout = packer.finalize()
+        assert packer.uses_canonical_atoms is True
+        assert layout.atoms_per_expert == 1
+        assert layout.atom_bytes == atom_bytes
+        assert layout.i_atom == I_atom
+        assert layout.first_atom == rank
+        assert layout.n64_repack is True
+        assert dir_path.stat().st_size == L * E * 2 * 24
+        # 3 atom segments ([5, 5, 2]) + 1 SFB segment (all 12 recs fit in max_seg_bytes).
+        assert len(seg_paths) == 4
+        assert packer.segment_names == (
+            f"shard-{rank:02d}/extents-experts-seg-000",
+            f"shard-{rank:02d}/extents-experts-seg-001",
+            f"shard-{rank:02d}/extents-experts-seg-002",
+            f"tp4/rank-{rank}/extents-experts-sfb-000",
+        )
+        tp4_packers.append(packer)
+
+    # Verify direct logical_loader vs inverse-repack fallback produce byte-identical atom files.
+    alt_base = tmp_path / "alt_compare"
+    cfg_alt = TieredMoeConfig(
+        num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_full // 4, top_k=2,
+        extents_dir=alt_base / "tp4_rank0", predictor_mode="none", rank=0, world_size=4,
+        lcm_shards=M, shared_base_dir=alt_base, model_tag="deepseek41", checkpoint_key="deadbeef12345678",
+    )
+    p_alt = TieredExpertExtentPacker(cfg_alt, canonical_segment_max_bytes=max_seg_bytes)
+    for l in range(L):
+        w3_s, w1_s, w2_s = _shard_logical(l, 4, 0)
+        w13_sfb, w2_sfb = _sfb_for_shard(l, 4, 0)
+        prep = _make_fake_w4a8_prepared(
+            w3_u8=w3_s, w1_u8=w1_s, w2_u8=w2_s, w13_sfb=w13_sfb, w2_sfb=w2_sfb,
+            hidden_size=H, intermediate_size=I_full // 4, n64_repack=True,
+        )
+        p_alt.ingest_layer(
+            l, prep, device=torch.device("cpu"), logical_loader=lambda l=l: _shard_logical(l, 4, 0),
+        )
+    p_alt.finalize()
+    def _published_atom_seg(root: Path, c: int, k: int) -> Path:
+        meta = json.loads((root / "canonical_mxfp4_atoms" / f"atom_{c:02d}.manifest.json").read_text())
+        return root / "canonical_mxfp4_atoms" / meta["segments_dir"] / f"atom_{c:02d}_seg_{k:03d}.bin"
+
+    for k in range(3):
+        b_inv = _published_atom_seg(base_dir, 0, k).read_bytes()
+        b_dir = _published_atom_seg(alt_base, 0, k).read_bytes()
+        assert b_inv == b_dir
+
+    # Record atom segment inode & mtime before TP2 and TP1 reuse them.
+    atom_stats_before = {
+        (c, k): (
+            _published_atom_seg(base_dir, c, k).stat().st_ino,
+            _published_atom_seg(base_dir, c, k).stat().st_mtime_ns,
+        )
+        for c in range(M)
+        for k in range(3)
+    }
+
+    def _forbidden_logical_loader():
+        raise AssertionError("logical_loader must not be called when canonical atoms already exist")
+
+    # Step 2: Pack TP2 (ranks 0..1, C=2) and TP1 (rank 0, C=4) reusing shared atoms without rewriting.
+    for world_size in (2, 1):
+        C = M // world_size
+        I_local = I_full // world_size
+        for rank in range(world_size):
+            cfg = TieredMoeConfig(
+                num_layers=L,
+                num_experts=E,
+                hidden_size=H,
+                intermediate_size=I_local,
+                top_k=2,
+                extents_dir=base_dir / f"tp{world_size}_rank{rank}",
+                predictor_mode="none",
+                rank=rank,
+                world_size=world_size,
+                lcm_shards=M,
+                shared_base_dir=base_dir,
+                model_tag="deepseek41",
+                checkpoint_key="deadbeef12345678",
+            )
+            packer = TieredExpertExtentPacker(cfg, canonical_segment_max_bytes=max_seg_bytes)
+            for l in range(L):
+                w3_s, w1_s, w2_s = _shard_logical(l, world_size, rank)
+                w13_sfb, w2_sfb = _sfb_for_shard(l, world_size, rank)
+                prep = _make_fake_w4a8_prepared(
+                    w3_u8=w3_s, w1_u8=w1_s, w2_u8=w2_s, w13_sfb=w13_sfb, w2_sfb=w2_sfb,
+                    hidden_size=H, intermediate_size=I_local, n64_repack=False,
+                )
+                packer.load_or_ingest(
+                    l,
+                    lambda p=prep: p,
+                    device=torch.device("cpu"),
+                    logical_loader=_forbidden_logical_loader,
+                )
+            dir_path, seg_paths, layout = packer.finalize()
+            assert packer.uses_canonical_atoms is True
+            assert layout.atoms_per_expert == C
+            assert layout.first_atom == rank * C
+            assert layout.n64_repack is False
+            assert dir_path.stat().st_size == L * E * (C + 1) * 24
+
+            expected_names = tuple(
+                f"shard-{c:02d}/extents-experts-seg-{k:03d}"
+                for c in range(rank * C, (rank + 1) * C)
+                for k in range(3)
+            ) + (f"tp{world_size}/rank-{rank}/extents-experts-sfb-000",)
+            assert packer.segment_names == expected_names
+
+            # Verify directory.bin entries assemble exact raw slabs and unpack identically to w13_rp/w2_rp.
+            raw_dir = dir_path.read_bytes()
+            entries = list(struct.iter_unpack("<IIQQ", raw_dir))
+            assert len(entries) == L * E * (C + 1)
+            seg_data = [p.read_bytes() for p in seg_paths]
+            for l in range(L):
+                w3_s, w1_s, w2_s = _shard_logical(l, world_size, rank)
+                w13_sfb, w2_sfb = _sfb_for_shard(l, world_size, rank)
+                expected_prep = _make_fake_w4a8_prepared(
+                    w3_u8=w3_s, w1_u8=w1_s, w2_u8=w2_s, w13_sfb=w13_sfb, w2_sfb=w2_sfb,
+                    hidden_size=H, intermediate_size=I_local, n64_repack=False,
+                )
+                for e in range(E):
+                    exp_idx = l * E + e
+                    slab = torch.zeros((layout.slab_bytes,), dtype=torch.uint8)
+                    for j in range(C):
+                        seg_i, _pad, rel_off, nbytes = entries[exp_idx * (C + 1) + j]
+                        assert nbytes == atom_bytes
+                        slab[j * atom_bytes : (j + 1) * atom_bytes] = torch.frombuffer(
+                            bytearray(seg_data[seg_i][rel_off : rel_off + nbytes]), dtype=torch.uint8,
+                        )
+                    seg_i, _pad, rel_off, nbytes = entries[exp_idx * (C + 1) + C]
+                    assert nbytes == layout.sfb_aligned_bytes
+                    slab[C * atom_bytes : C * atom_bytes + nbytes] = torch.frombuffer(
+                        bytearray(seg_data[seg_i][rel_off : rel_off + nbytes]), dtype=torch.uint8,
+                    )
+                    unpacked_w13, unpacked_w2 = _unpack_atoms_reference_cpu(
+                        slab,
+                        atoms_per_expert=C,
+                        atom_bytes=atom_bytes,
+                        hidden_size=H,
+                        i_atom=I_atom,
+                        n64_repack=False,
+                    )
+                    assert torch.equal(unpacked_w13, expected_prep._impl.w1_fp4[e])
+                    assert torch.equal(unpacked_w2, expected_prep._impl.w2_fp4[e])
+                    sfb_base = C * atom_bytes
+                    assert torch.equal(
+                        slab[sfb_base : sfb_base + layout.b_w1s],
+                        w13_sfb[e].reshape(-1),
+                    )
+                    assert torch.equal(
+                        slab[sfb_base + layout.b_w1s : sfb_base + layout.b_w1s + layout.b_w2s],
+                        w2_sfb[e].reshape(-1),
+                    )
+
+    # Confirm zero atom files were rewritten during TP2 and TP1 packing.
+    for (c, k), before in atom_stats_before.items():
+        st = _published_atom_seg(base_dir, c, k).stat()
+        assert (st.st_ino, st.st_mtime_ns) == before
+
+
+@pytest.mark.parametrize(("world_size", "rank", "n64_repack"), [(4, 2, True), (2, 1, False)])
+def test_canonical_resident_strided_initializers_2d_and_3d_scatter_reconstruction(
+    tmp_path: Path, world_size: int, rank: int, n64_repack: bool,
+):
+    L, E = 3, 4
+    H, I_full, M = 256, 512, 4
+    I_atom = I_full // M
+    C = M // world_size
+    I_local = I_full // world_size
+    atom_bytes = 2 * I_atom * (H // 2) + H * (I_atom // 2)
+
+    gen = torch.Generator().manual_seed(777 + world_size * 10 + rank)
+    layers_logical = [
+        (
+            torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(1, 200, (E, 2 * I_local, H // 32), dtype=torch.uint8, generator=gen),
+            torch.randint(1, 200, (E, H, I_local // 32), dtype=torch.uint8, generator=gen),
+        )
+        for _ in range(L)
+    ]
+
+    base_dir = tmp_path / f"res_tp{world_size}"
+    cfg = TieredMoeConfig(
+        num_layers=L,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I_local,
+        top_k=2,
+        extents_dir=base_dir / f"tp{world_size}_rank{rank}",
+        predictor_mode="none",
+        rank=rank,
+        world_size=world_size,
+        lcm_shards=M,
+        shared_base_dir=base_dir,
+        model_tag="deepseek41",
+    )
+    # 5 records per segment splits layer 1 across seg 0 and seg 1.
+    packer = TieredExpertExtentPacker(cfg, canonical_segment_max_bytes=5 * atom_bytes)
+    prepared_layers = []
+    for l, (w3_u8, w1_u8, w2_u8, w13_sfb, w2_sfb) in enumerate(layers_logical):
+        prep = _make_fake_w4a8_prepared(
+            w3_u8=w3_u8,
+            w1_u8=w1_u8,
+            w2_u8=w2_u8,
+            w13_sfb=w13_sfb,
+            w2_sfb=w2_sfb,
+            hidden_size=H,
+            intermediate_size=I_local,
+            n64_repack=n64_repack,
+        )
+        packer.attach_resident_layer(l, prep)
+        prepared_layers.append(prep)
+
+    specs = packer.build_strided_initializers()
+    assert len(specs) > 0
+
+    # Verify payload naming and 2D-vs-3D field geometry.
+    for spec in specs:
+        assert spec.payload_name.startswith(("shard-", f"tp{world_size}/rank-{rank}/"))
+        if C == 1:
+            assert all(int(getattr(f, "inner_count", 1)) == 1 for f in spec.fields)
+        elif spec.payload_name.startswith("shard-"):
+            assert len(spec.fields) == 3
+            assert spec.fields[0].inner_count == 1
+            assert spec.fields[1].inner_count == 1
+            assert spec.fields[2].inner_count == H
+
+    # Simulate Helios loading all resident tensors from zeroed GPU memory via StridedInitializerSpec.
+    target_buffers: dict[int, tuple[torch.Tensor, int]] = {}
+    simulated: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for prep in prepared_layers:
+        impl = prep._impl
+        dst_w13 = torch.zeros_like(impl.w1_fp4)
+        dst_w2 = torch.zeros_like(impl.w2_fp4)
+        dst_w13_sfb = torch.zeros_like(impl.w1_blockscale)
+        dst_w2_sfb = torch.zeros_like(impl.w2_blockscale)
+        for orig, dst in (
+            (impl.w1_fp4, dst_w13),
+            (impl.w2_fp4, dst_w2),
+            (impl.w1_blockscale, dst_w13_sfb),
+            (impl.w2_blockscale, dst_w2_sfb),
+        ):
+            target_buffers[int(orig.data_ptr())] = (dst, orig.numel() * orig.element_size())
+        simulated.append((dst_w13, dst_w2, dst_w13_sfb, dst_w2_sfb))
+
+    _simulate_strided_initializers(specs, target_buffers)
+
+    for l, ((w3_u8, w1_u8, w2_u8, w13_sfb, w2_sfb), (dst_w13, dst_w2, dst_w13_sfb, dst_w2_sfb)) in enumerate(
+        zip(layers_logical, simulated, strict=True)
+    ):
+        expected_w13_logical = torch.cat((w3_u8, w1_u8), dim=1).contiguous()
+        assert torch.equal(dst_w13.view(torch.uint8).reshape_as(expected_w13_logical), expected_w13_logical)
+        assert torch.equal(dst_w2.view(torch.uint8).reshape_as(w2_u8), w2_u8)
+        assert torch.equal(dst_w13_sfb, w13_sfb)
+        assert torch.equal(dst_w2_sfb, w2_sfb)
+
+        # In-place startup repack reproduces the exact b12x W4A8 tensors used by serving graphs.
+        repacked_w13 = repack_w4a8_weight(
+            dst_w13.view(torch.uint8).reshape(E, 2 * I_local, H // 2),
+            size_n=2 * I_local,
+            size_k=H,
+            n64_repack=n64_repack,
+            group_rows=I_local,
+        )
+        repacked_w2 = repack_w4a8_weight(
+            dst_w2.view(torch.uint8).reshape(E, H, I_local // 2),
+            size_n=H,
+            size_k=I_local,
+            n64_repack=n64_repack,
+            group_rows=H,
+        )
+        assert torch.equal(repacked_w13, prepared_layers[l]._impl.w1_fp4)
+        assert torch.equal(repacked_w2, prepared_layers[l]._impl.w2_fp4)
+
+
+def test_attachment_canonical_properties_zero_ranges_and_legacy_fallback(tmp_path: Path):
+    L, E, H, I_full, M = 2, 2, 256, 512, 4
+    I_local = I_full // 4
+
+    # Invalid lcm_shards validation.
+    with pytest.raises(ValueError, match="divisible by world_size"):
+        TieredMoeConfig(
+            num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=2,
+            extents_dir=tmp_path / "bad", world_size=3, lcm_shards=4,
+        )
+
+    # Resident canonical attachment exposes uses_canonical_w4a8_atoms and zero_ranges (no unused weight accessor).
+    res_params = TieredMoeOffloadParameters(
+        enabled=False,
+        extents_dir=str(tmp_path / "canon_shared"),
+    )
+    att_res = TieredMoeAttachment.configure(
+        res_params,
+        model_tag="deepseek41",
+        num_layers=L,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I_local,
+        top_k=2,
+        kernel_cache=tmp_path / "kernels",
+        checkpoint_key="0123456789abcdef",
+        rank=0,
+        world_size=4,
+        lcm_shards=M,
+    )
+    assert att_res.enabled is False
+    assert att_res.shares_resident_slabs is True
+    assert att_res.uses_canonical_w4a8_atoms is False  # Not determined until layers are attached.
+
+    gen = torch.Generator().manual_seed(42)
+    layers = []
+    expected_zero_ranges: list[tuple[int, int]] = []
+    for _ in range(L):
+        w3_u8 = torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen)
+        w1_u8 = torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen)
+        w2_u8 = torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, generator=gen)
+        w13_sfb = torch.randint(1, 200, (E, 2 * I_local, H // 32), dtype=torch.uint8, generator=gen)
+        w2_sfb = torch.randint(1, 200, (E, H, I_local // 32), dtype=torch.uint8, generator=gen)
+        prep = _make_fake_w4a8_prepared(
+            w3_u8=w3_u8, w1_u8=w1_u8, w2_u8=w2_u8, w13_sfb=w13_sfb, w2_sfb=w2_sfb,
+            hidden_size=H, intermediate_size=I_local, n64_repack=True,
+        )
+        layers.append(SimpleNamespace(experts=SimpleNamespace(experts=prep)))
+        impl = prep._impl
+        for t in (impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale):
+            expected_zero_ranges.append((int(t.data_ptr()), int(t.numel() * t.element_size())))
+
+    weights = SimpleNamespace(layers=tuple(layers))
+    assert att_res.bind_weights(weights, device=torch.device("cpu"), core_storage=None) is None
+    assert att_res.uses_canonical_w4a8_atoms is True
+    assert isinstance(att_res.canonical_w4a8_layout, ExpertSlabLayout)
+    assert not hasattr(att_res, "resident_layer_weights")
+    assert not hasattr(att_res.slab_packer, "resident_layer_weights")
+    assert att_res.zero_ranges() == tuple(expected_zero_ranges)
+    export_kw = att_res.export_kwargs(stream=None, graph_pool=None, core_storage=None, serving_graph_names=())
+    assert len(export_kw["strided_initializers"]) > 0
+
+    # Corrupting a shared atom segment causes SHA-256 verification to reject reuse.
+    atom_meta = json.loads(
+        (tmp_path / "canon_shared" / "canonical_mxfp4_atoms" / "atom_00.manifest.json").read_text()
+    )
+    atom_seg = (
+        tmp_path / "canon_shared" / "canonical_mxfp4_atoms" / atom_meta["segments_dir"] / "atom_00_seg_000.bin"
+    )
+    raw = bytearray(atom_seg.read_bytes())
+    raw[len(raw) // 2] ^= 0xFF
+    atom_seg.write_bytes(bytes(raw))
+    att_corrupt = TieredMoeAttachment.configure(
+        res_params,
+        model_tag="deepseek41",
+        num_layers=L,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I_local,
+        top_k=2,
+        kernel_cache=tmp_path / "kernels",
+        checkpoint_key="0123456789abcdef",
+        rank=0,
+        world_size=4,
+        lcm_shards=M,
+    )
+    with pytest.raises(ValueError, match="SHA-256 verification"):
+        att_corrupt.bind_weights(weights, device=torch.device("cpu"), core_storage=None)
+
+    # Non-MXFP4 layers (NVFP4) preserve single-extent mode even when lcm_shards > 1.
+    nvfp4_params = TieredMoeOffloadParameters(enabled=False, extents_dir=str(tmp_path / "nvfp4_shared"))
+    att_nv = TieredMoeAttachment.configure(
+        nvfp4_params,
+        model_tag="qwen38",
+        num_layers=1,
+        num_experts=2,
+        hidden_size=64,
+        intermediate_size=32,
+        top_k=2,
+        kernel_cache=tmp_path / "kernels",
+        rank=0,
+        world_size=2,
+        lcm_shards=4,
+    )
+    nv_impl = SimpleNamespace(
+        nvfp4_csf=None,
+        representation=None,
+        plan="impl-plan",
+        w1_fp4=torch.randint(0, 256, (2, 32), dtype=torch.uint8, generator=gen),
+        w2_fp4=torch.randint(0, 256, (2, 16), dtype=torch.uint8, generator=gen),
+        w1_blockscale=torch.randint(0, 256, (2, 16), dtype=torch.uint8, generator=gen),
+        w2_blockscale=torch.randint(0, 256, (2, 16), dtype=torch.uint8, generator=gen),
+        a1_gscale=torch.ones(2, dtype=torch.float32),
+        w1_alphas=torch.ones(2, dtype=torch.float32),
+        a2_gscale=torch.ones(2, dtype=torch.float32),
+        w2_alphas=torch.ones(2, dtype=torch.float32),
+    )
+    nv_prep = object.__new__(fused_moe.PreparedExperts)
+    object.__setattr__(nv_prep, "plan", "outer-plan")
+    object.__setattr__(nv_prep, "_impl", nv_impl)
+    att_nv.bind_weights(SimpleNamespace(layers=(SimpleNamespace(experts=SimpleNamespace(experts=nv_prep)),)),
+                        device=torch.device("cpu"), core_storage=None)
+    assert att_nv.uses_canonical_w4a8_atoms is False
+    assert att_nv.canonical_w4a8_layout is None
+    assert att_nv.slab_packer is not None and att_nv.slab_packer.segment_names == ()
+
+
+def test_canonical_w13_layout_enforcement_repack_flag_identity_and_close(tmp_path: Path):
+    from hyperflare_recipes.components.tiered_moe.packer import _is_w4a8_mxfp4_layer
+
+    L, E, H, I_full, M = 2, 2, 256, 512, 4
+    I_tp4 = I_full // 4
+    I_tp2 = I_full // 2
+    I_tp1 = I_full
+    gen = torch.Generator().manual_seed(99)
+
+    def _make_layer(i_local: int, *, n64: bool, w13_layout: str = "w13"):
+        w3_u8 = torch.randint(0, 256, (E, i_local, H // 2), dtype=torch.uint8, generator=gen)
+        w1_u8 = torch.randint(0, 256, (E, i_local, H // 2), dtype=torch.uint8, generator=gen)
+        w2_u8 = torch.randint(0, 256, (E, H, i_local // 2), dtype=torch.uint8, generator=gen)
+        w13_sfb = torch.randint(1, 200, (E, 2 * i_local, H // 32), dtype=torch.uint8, generator=gen)
+        w2_sfb = torch.randint(1, 200, (E, H, i_local // 32), dtype=torch.uint8, generator=gen)
+        prep = _make_fake_w4a8_prepared(
+            w3_u8=w3_u8, w1_u8=w1_u8, w2_u8=w2_u8, w13_sfb=w13_sfb, w2_sfb=w2_sfb,
+            hidden_size=H, intermediate_size=i_local, n64_repack=n64,
+        )
+        prep._impl.plan.w13_layout = w13_layout
+        return prep
+
+    # w13_layout != "w13" is rejected from canonical W4A8 mode and falls back to single-extent.
+    w31_prep = _make_layer(I_tp4, n64=True, w13_layout="w31")
+    w13_prep = _make_layer(I_tp4, n64=True, w13_layout="w13")
+    assert _is_w4a8_mxfp4_layer(w31_prep._impl) is False
+    assert _is_w4a8_mxfp4_layer(w13_prep._impl) is True
+
+    cfg_w31 = TieredMoeConfig(
+        num_layers=1, num_experts=E, hidden_size=H, intermediate_size=I_tp4, top_k=2,
+        extents_dir=tmp_path / "w31_ext", world_size=4, rank=0, lcm_shards=M,
+    )
+    packer_w31 = TieredExpertExtentPacker(cfg_w31)
+    packer_w31.attach_resident_layer(0, w31_prep)
+    packer_w31.finalize()
+    assert packer_w31.uses_canonical_atoms is False
+
+    # build_strided_initializers emits a 4-byte shared/w4a8-repack-flag initializer setting flag=1.
+    cfg_flag = TieredMoeConfig(
+        num_layers=1, num_experts=E, hidden_size=H, intermediate_size=I_tp4, top_k=2,
+        extents_dir=tmp_path / "flag_ext", world_size=4, rank=0, lcm_shards=M,
+        shared_base_dir=tmp_path / "flag_shared", model_tag="deepseek41",
+    )
+    packer_flag = TieredExpertExtentPacker(cfg_flag)
+    packer_flag.attach_resident_layer(0, w13_prep)
+    repack_flag = torch.zeros((1,), dtype=torch.int32)
+    specs = packer_flag.build_strided_initializers(repack_flag=repack_flag)
+    flag_specs = [s for s in specs if s.payload_name == "shared/w4a8-repack-flag"]
+    assert len(flag_specs) == 1
+    fs = flag_specs[0]
+    assert Path(fs.source_path) == (tmp_path / "flag_shared" / "w4a8_repack_flag.bin").resolve()
+    assert fs.record_count == 1 and fs.record_stride == 4 and fs.source_offset == 0
+    assert len(fs.fields) == 1 and fs.fields[0].nbytes == 4 and fs.fields[0].destination_stride == 4
+    dst_flag = torch.zeros((1,), dtype=torch.int32)
+    _simulate_strided_initializers(
+        (fs,), {int(repack_flag.data_ptr()): (dst_flag, 4)},
+    )
+    assert int(dst_flag.item()) == 1
+    with pytest.raises(ValueError, match="repack_flag"):
+        packer_flag.build_strided_initializers(repack_flag=torch.zeros((2,), dtype=torch.int32))
+    with pytest.raises(ValueError, match="repack_flag"):
+        packer_flag.build_strided_initializers(repack_flag=torch.zeros((1,), dtype=torch.int64))
+
+    # Forward-cache identity_fields isolate standalone vs canonical offload and TP1/TP2/TP4 atoms.
+    off_params = TieredMoeOffloadParameters(
+        enabled=True, predictor_mode="none", extents_dir=str(tmp_path / "id_ext"),
+    )
+    assert TieredMoeAttachment.identity_fields_for(off_params) != TieredMoeAttachment.identity_fields_for(
+        off_params, lcm_shards=4,
+    )
+    assert "tiered_moe_lcm_shards" not in TieredMoeAttachment.identity_fields_for(off_params)
+    assert TieredMoeAttachment.identity_fields_for(off_params, lcm_shards=4)["tiered_moe_lcm_shards"] == "4"
+
+    att_standalone = TieredMoeAttachment.configure(
+        off_params, model_tag="deepseek41", num_layers=1, num_experts=E,
+        hidden_size=H, intermediate_size=I_tp4, top_k=2, kernel_cache=tmp_path / "k",
+        rank=0, world_size=4, lcm_shards=None,
+    )
+    att_tp4 = TieredMoeAttachment.configure(
+        off_params, model_tag="deepseek41", num_layers=1, num_experts=E,
+        hidden_size=H, intermediate_size=I_tp4, top_k=2, kernel_cache=tmp_path / "k",
+        rank=0, world_size=4, lcm_shards=4,
+    )
+    att_tp2 = TieredMoeAttachment.configure(
+        off_params, model_tag="deepseek41", num_layers=1, num_experts=E,
+        hidden_size=H, intermediate_size=I_tp2, top_k=2, kernel_cache=tmp_path / "k",
+        rank=0, world_size=2, lcm_shards=4,
+    )
+    att_tp1 = TieredMoeAttachment.configure(
+        off_params, model_tag="deepseek41", num_layers=1, num_experts=E,
+        hidden_size=H, intermediate_size=I_tp1, top_k=2, kernel_cache=tmp_path / "k",
+        rank=0, world_size=1, lcm_shards=4,
+    )
+    assert att_standalone.identity_fields() != att_tp4.identity_fields()
+
+    assert att_tp4.packer is not None and att_tp2.packer is not None and att_tp1.packer is not None
+    att_tp4.packer.ingest_layer(0, _make_layer(I_tp4, n64=True), device=torch.device("cpu"))
+    att_tp2.packer.ingest_layer(0, _make_layer(I_tp2, n64=False), device=torch.device("cpu"))
+    att_tp1.packer.ingest_layer(0, _make_layer(I_tp1, n64=False), device=torch.device("cpu"))
+    ids = [
+        att_standalone.identity_fields(),
+        att_tp4.identity_fields(),
+        att_tp2.identity_fields(),
+        att_tp1.identity_fields(),
+    ]
+    assert len({tuple(sorted(d.items())) for d in ids}) == 4
+    assert att_tp4.identity_fields()["tiered_moe_atoms_per_expert"] == "1"
+    assert att_tp4.identity_fields()["tiered_moe_n64_repack"] == "1"
+    assert att_tp2.identity_fields()["tiered_moe_atoms_per_expert"] == "2"
+    assert att_tp2.identity_fields()["tiered_moe_n64_repack"] == "0"
+    assert att_tp1.identity_fields()["tiered_moe_atoms_per_expert"] == "4"
+
+    # TieredMoeAttachment.close() closes open packer and slab_packer handles even when runtime is None.
+    att_early = TieredMoeAttachment.configure(
+        off_params, model_tag="deepseek41", num_layers=L, num_experts=E,
+        hidden_size=H, intermediate_size=I_tp4, top_k=2, kernel_cache=tmp_path / "k",
+        rank=0, world_size=4, lcm_shards=4,
+    )
+    assert att_early.packer is not None and att_early.runtime is None
+    att_early.packer.ingest_layer(0, _make_layer(I_tp4, n64=True), device=torch.device("cpu"))
+    open_files = [
+        w.file for w in att_early.packer._atom_writers.values() if w.file is not None
+    ]
+    if att_early.packer._sfb_writer.file is not None:
+        open_files.append(att_early.packer._sfb_writer.file)
+    assert open_files, "expected open segment file handles before finalize()"
+    att_early.close()
+    assert all(f.closed for f in open_files)
+    assert all(w.file is None for w in att_early.packer._atom_writers.values())
+    assert att_early.packer._sfb_writer.file is None
+
+    # Also verify slab_packer closing on legacy single-extent early error.
+    att_legacy = TieredMoeAttachment.configure(
+        TieredMoeOffloadParameters(enabled=False, extents_dir=str(tmp_path / "legacy_early")),
+        model_tag="qwen38", num_layers=L, num_experts=E,
+        hidden_size=H, intermediate_size=I_tp4, top_k=2, kernel_cache=tmp_path / "k",
+        rank=0, world_size=4, lcm_shards=None,
+    )
+    assert att_legacy.slab_packer is not None and att_legacy.runtime is None
+    att_legacy.slab_packer.attach_resident_layer(0, _make_layer(I_tp4, n64=True))
+    seg_f = att_legacy.slab_packer._cur_seg_file
+    assert seg_f is not None and not seg_f.closed
+    att_legacy.close()
+    assert seg_f.closed and att_legacy.slab_packer._cur_seg_file is None
+    att_tp4.close()
+    att_tp2.close()
+    att_tp1.close()
+
+
+def test_tiered_moe_runtime_embed_prefetch_preserves_canonical_geometry_across_pickle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AOTInductor worker pickling strips runtime.layout; embed_prefetch must keep atom geometry."""
+    import pickle
+
+    from hyperflare_recipes.components.tiered_moe import runtime as tiered_runtime
+
+    rt = object.__new__(tiered_runtime.TieredMoeRuntime)
+    rt.config = TieredMoeConfig(
+        extents_dir=tmp_path / "extents",
+        num_layers=4,
+        num_experts=64,
+        hidden_size=256,
+        intermediate_size=128,
+        top_k=4,
+        predictor_mode="learned",
+        predictor_weights_path=tmp_path / "pred.safetensors",
+        max_decode_tokens=8,
+    )
+    rt.layout = SimpleNamespace(
+        slab_bytes=16 << 20,
+        atoms_per_expert=2,
+        atom_bytes=4 << 20,
+        sfb_aligned_bytes=1 << 20,
+        i_atom=128,
+        n64_repack=False,
+    )
+    rt.slab_bytes = 16 << 20
+    rt.atoms_per_expert = 2
+    rt.atom_bytes = 4 << 20
+    rt.sfb_bytes = 1 << 20
+    rt.i_atom = 128
+    rt.n64_repack = 0
+    rt.direct_pool_nvfp4 = False
+    rt.k_dma = 2
+    rt.k_nvme = 3
+    rt.cache_dir = "/tmp/fake-kernel-cache"
+    rt.dir_meta = torch.zeros(32, dtype=torch.int64)
+    rt._state_reads = torch.zeros(4, dtype=torch.int32)
+    rt.feat_scratch = torch.zeros(4, dtype=torch.bfloat16)
+    rt._pred_reads = torch.zeros(4, dtype=torch.int32)
+    w = torch.zeros((4, 4), dtype=torch.bfloat16)
+    b = torch.zeros((4,), dtype=torch.bfloat16)
+    rt.embed_pred_weights = {0: (w, b, w, b)}
+    rt.embed_pred_meta = {0: (1.0, 0.0, 0.0, 0, 4)}
+    rt.pred_router_weights = (w,)
+    rt.router_biases = (b,)
+    # Populate handles that __getstate__ strips for AOTInductor worker processes.
+    rt.mod = object()
+    rt._prefetch_stream_raw = object()
+    rt.control_region = object()
+    rt._init_graph = object()
+    rt.staged_experts_weights = object()
+
+    unpickled = pickle.loads(pickle.dumps(rt))
+    assert unpickled.layout is None
+    assert unpickled.atoms_per_expert == 2
+    assert unpickled.atom_bytes == (4 << 20)
+    assert unpickled.sfb_bytes == (1 << 20)
+
+    recorded: list[tuple[int, int, int]] = []
+
+    def _capture_prefetch(*args):
+        recorded.append((int(args[-3]), int(args[-2]), int(args[-1])))
+
+    monkeypatch.setattr(tiered_runtime, "_op_embed_prefetch", _capture_prefetch)
+    emb = torch.zeros((2, 256), dtype=torch.bfloat16)
+    n_valid = torch.tensor([2], dtype=torch.int32)
+    rt.embed_prefetch(emb, n_valid)
+    unpickled.embed_prefetch(emb, n_valid)
+    assert recorded == [
+        (2, 4 << 20, 1 << 20),
+        (2, 4 << 20, 1 << 20),
+    ]
+
+
+def _write_minimal_safetensors(path: Path, tensors: dict[str, bytes]) -> str:
+    """Write a minimal valid safetensors file and return its header SHA-256."""
+    import hashlib
+
+    header: dict[str, object] = {}
+    offset = 0
+    payload = bytearray()
+    for name, raw in tensors.items():
+        header[name] = {
+            "dtype": "U8",
+            "shape": [len(raw)],
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        payload.extend(raw)
+        offset += len(raw)
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + bytes(payload))
+    return hashlib.sha256(header_bytes).hexdigest()
+
+
+def test_checkpoint_key_binds_payload_bytes_and_rebuilds_on_middle_expert_change(tmp_path: Path):
+    """Identical safetensors headers with changed middle-expert payload bytes produce distinct keys."""
+    L, E, H, I_local, M = 2, 3, 256, 128, 4
+    gen = torch.Generator().manual_seed(303)
+    layers_a = [
+        (
+            torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(1, 200, (E, 2 * I_local, H // 32), dtype=torch.uint8, generator=gen),
+            torch.randint(1, 200, (E, H, I_local // 32), dtype=torch.uint8, generator=gen),
+        )
+        for _ in range(L)
+    ]
+    # Checkpoint B mutates ONLY middle expert (expert 1) of layer 1; headers and byte lengths match A.
+    layers_b = [
+        tuple(t.clone() for t in layer)
+        for layer in layers_a
+    ]
+    layers_b[1][0][1, 0, 0] ^= 0x5A
+
+    snap_a = tmp_path / "ckpt_a"
+    snap_b = tmp_path / "ckpt_b"
+    hdr_a = _write_minimal_safetensors(
+        snap_a / "model.safetensors",
+        {f"l{l}.w3": bytes(layers_a[l][0].numpy()) for l in range(L)},
+    )
+    hdr_b = _write_minimal_safetensors(
+        snap_b / "model.safetensors",
+        {f"l{l}.w3": bytes(layers_b[l][0].numpy()) for l in range(L)},
+    )
+    assert hdr_a == hdr_b
+
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    manifest_a = inspect_indexed_checkpoint(snap_a)
+    manifest_b = inspect_indexed_checkpoint(snap_b)
+    assert [s.header_sha256 for s in manifest_a.shards] == [s.header_sha256 for s in manifest_b.shards]
+    key_a = TieredMoeAttachment.checkpoint_key_for(manifest_a)
+    key_b = TieredMoeAttachment.checkpoint_key_for(manifest_b)
+    assert key_a is not None and key_a.startswith("sha256:")
+    assert key_b is not None and key_b.startswith("sha256:")
+    assert key_a != key_b
+
+    # Missing local shard files must return None; synthetic header-only stubs must not qualify for reuse.
+    missing_manifest = SimpleNamespace(
+        snapshot=tmp_path / "does_not_exist",
+        shards=(SimpleNamespace(path="model.safetensors", header_sha256=hdr_a),),
+    )
+    assert TieredMoeAttachment.checkpoint_key_for(missing_manifest) is None
+    hdr_only = SimpleNamespace(shards=(SimpleNamespace(header_sha256=hdr_a),))
+    hdr_key = TieredMoeAttachment.checkpoint_key_for(hdr_only)
+    assert hdr_key is not None and hdr_key.startswith("hdr:")
+
+    # Reusing the same explicit extents_dir for checkpoint B must rebuild and persist B's middle expert.
+    shared_dir = tmp_path / "shared_extents"
+    for key, layers in ((key_a, layers_a), (key_b, layers_b)):
+        cfg = TieredMoeConfig(
+            num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=2,
+            extents_dir=shared_dir / "tp4_r0", predictor_mode="none", rank=0, world_size=4,
+            lcm_shards=M, shared_base_dir=shared_dir, model_tag="deepseek41", checkpoint_key=key,
+        )
+        packer = TieredExpertExtentPacker(cfg)
+        for l, (w3, w1, w2, w13_s, w2_s) in enumerate(layers):
+            prep = _make_fake_w4a8_prepared(
+                w3_u8=w3, w1_u8=w1, w2_u8=w2, w13_sfb=w13_s, w2_sfb=w2_s,
+                hidden_size=H, intermediate_size=I_local, n64_repack=True,
+            )
+            packer.load_or_ingest(l, lambda p=prep: p, device=torch.device("cpu"))
+        _dir_path, seg_paths, layout = packer.finalize()
+        packer.close()
+
+    # Verify the persisted canonical atom bytes for layer 1, expert 1 equal checkpoint B (not A).
+    atom_bytes = layout.atom_bytes
+    persisted = seg_paths[0].read_bytes()
+    rec_offset = (1 * E + 1) * atom_bytes
+    b_half = I_local * (H // 2)
+    persisted_w3 = torch.frombuffer(bytearray(persisted[rec_offset : rec_offset + b_half]), dtype=torch.uint8)
+    assert torch.equal(persisted_w3.reshape(I_local, H // 2), layers_b[1][0][1])
+    assert not torch.equal(persisted_w3.reshape(I_local, H // 2), layers_a[1][0][1])
+
+
+def test_canonical_same_length_corruption_and_middle_expert_mismatch_rejected(tmp_path: Path):
+    """Both offload and resident reuse reject same-length segment corruption and middle-expert mismatches."""
+    L, E, H, I_local, M = 2, 3, 256, 128, 4
+    gen = torch.Generator().manual_seed(404)
+    layers = [
+        (
+            torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, generator=gen),
+            torch.randint(1, 200, (E, 2 * I_local, H // 32), dtype=torch.uint8, generator=gen),
+            torch.randint(1, 200, (E, H, I_local // 32), dtype=torch.uint8, generator=gen),
+        )
+        for _ in range(L)
+    ]
+
+    def _make_layers(src):
+        return [
+            _make_fake_w4a8_prepared(
+                w3_u8=w3, w1_u8=w1, w2_u8=w2, w13_sfb=w13_s, w2_sfb=w2_s,
+                hidden_size=H, intermediate_size=I_local, n64_repack=True,
+            )
+            for w3, w1, w2, w13_s, w2_s in src
+        ]
+
+    base_dir = tmp_path / "integrity"
+    ckpt_key = "sha256:0123456789abcdef0123456789abcdef"
+    cfg = TieredMoeConfig(
+        num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=2,
+        extents_dir=base_dir / "tp4_r0", predictor_mode="none", rank=0, world_size=4,
+        lcm_shards=M, shared_base_dir=base_dir, model_tag="deepseek41", checkpoint_key=ckpt_key,
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    for l, prep in enumerate(_make_layers(layers)):
+        packer.ingest_layer(l, prep, device=torch.device("cpu"))
+    _dir_path, seg_paths, _layout = packer.finalize()
+    packer.close()
+
+    # 1. Middle-expert mutation under the same key is rejected by resident full-layer verification.
+    mutated = [tuple(t.clone() for t in layer) for layer in layers]
+    mutated[1][0][1, 5, 7] ^= 0xFF  # middle expert 1 of layer 1
+    res_packer = TieredExpertExtentPacker(cfg)
+    mut_preps = _make_layers(mutated)
+    res_packer.attach_resident_layer(0, mut_preps[0])
+    with pytest.raises(ValueError, match="does not match resident weights"):
+        res_packer.attach_resident_layer(1, mut_preps[1])
+    res_packer.close()
+
+    # 2. Same-length byte corruption of persisted SFB segment is rejected by offload and resident reuse.
+    sfb_seg = seg_paths[-1]
+    sfb_orig = sfb_seg.read_bytes()
+    sfb_bad = bytearray(sfb_orig)
+    sfb_bad[len(sfb_bad) // 2] ^= 0xFF
+    sfb_seg.write_bytes(bytes(sfb_bad))
+    try:
+        off_packer = TieredExpertExtentPacker(cfg)
+        with pytest.raises(ValueError, match="SFB segment.*SHA-256 verification"):
+            off_packer.ingest_layer(0, _make_layers(layers)[0], device=torch.device("cpu"))
+        off_packer.close()
+        res_packer2 = TieredExpertExtentPacker(cfg)
+        with pytest.raises(ValueError, match="SFB segment.*SHA-256 verification"):
+            res_packer2.attach_resident_layer(0, _make_layers(layers)[0])
+        res_packer2.close()
+    finally:
+        sfb_seg.write_bytes(sfb_orig)
+
+    # 3. Same-length byte corruption of persisted atom segment is rejected by offload reuse.
+    atom_seg = seg_paths[0]
+    atom_orig = atom_seg.read_bytes()
+    atom_bad = bytearray(atom_orig)
+    atom_bad[len(atom_bad) // 2] ^= 0xFF
+    atom_seg.write_bytes(bytes(atom_bad))
+    try:
+        off_packer2 = TieredExpertExtentPacker(cfg)
+        with pytest.raises(ValueError, match="atom segment.*SHA-256 verification"):
+            off_packer2.ingest_layer(0, _make_layers(layers)[0], device=torch.device("cpu"))
+        off_packer2.close()
+    finally:
+        atom_seg.write_bytes(atom_orig)
+
+
+def test_canonical_atomic_generation_interruption_and_scale_replacement(tmp_path: Path):
+    """Interrupted rebuild preserves generation A; rebuilding B replaces layer_scales.pt atomically."""
+    L, E, H, I_local, M = 2, 3, 256, 128, 4
+    gen_a = torch.Generator().manual_seed(501)
+    gen_b = torch.Generator().manual_seed(502)
+
+    def _build_checkpoint(gen: torch.Generator, scale_offset: float):
+        preps = []
+        for l in range(L):
+            prep = _make_fake_w4a8_prepared(
+                w3_u8=torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+                w1_u8=torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen),
+                w2_u8=torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, generator=gen),
+                w13_sfb=torch.randint(1, 200, (E, 2 * I_local, H // 32), dtype=torch.uint8, generator=gen),
+                w2_sfb=torch.randint(1, 200, (E, H, I_local // 32), dtype=torch.uint8, generator=gen),
+                hidden_size=H, intermediate_size=I_local, n64_repack=True,
+            )
+            base = scale_offset + l * 10.0
+            prep._impl.a1_gscale = torch.tensor([base + e for e in range(E)], dtype=torch.float32)
+            prep._impl.w1_alphas = torch.tensor([base + 100.0 + e for e in range(E)], dtype=torch.float32)
+            prep._impl.a2_gscale = torch.tensor([base + 200.0 + e for e in range(E)], dtype=torch.float32)
+            prep._impl.w2_alphas = torch.tensor([base + 300.0 + e for e in range(E)], dtype=torch.float32)
+            preps.append(prep)
+        return preps
+
+    preps_a = _build_checkpoint(gen_a, scale_offset=1.0)
+    preps_b = _build_checkpoint(gen_b, scale_offset=500.0)
+    key_a = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    key_b = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    shared_dir = tmp_path / "gen_test"
+    rank_dir = shared_dir / "tp4_r0"
+
+    def _cfg(key: str) -> TieredMoeConfig:
+        return TieredMoeConfig(
+            num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=2,
+            extents_dir=rank_dir, predictor_mode="none", rank=0, world_size=4,
+            lcm_shards=M, shared_base_dir=shared_dir, model_tag="deepseek41", checkpoint_key=key,
+        )
+
+    # 1. Publish checkpoint A.
+    p_a = TieredExpertExtentPacker(_cfg(key_a))
+    for l in range(L):
+        p_a.ingest_layer(l, preps_a[l], device=torch.device("cpu"))
+    dir_a, segs_a, _ = p_a.finalize()
+    p_a.close()
+    a_manifest_before = (rank_dir / "extents_manifest.json").read_text()
+    a_atom_bytes_before = segs_a[0].read_bytes()
+
+    # 2. Start rebuilding checkpoint B over the same extents_dir, ingest only layer 0, then abort via close().
+    p_b_abort = TieredExpertExtentPacker(_cfg(key_b))
+    p_b_abort.ingest_layer(0, preps_b[0], device=torch.device("cpu"))
+    p_b_abort.close()
+
+    # Checkpoint A's live manifest, segments, and cached scales must remain completely untouched.
+    assert (rank_dir / "extents_manifest.json").read_text() == a_manifest_before
+    assert segs_a[0].read_bytes() == a_atom_bytes_before
+    assert not list(rank_dir.glob(".staging_*"))
+    assert not list((shared_dir / "canonical_mxfp4_atoms").glob(".staging_*"))
+
+    p_a_verify = TieredExpertExtentPacker(_cfg(key_a))
+    scales_a_reused = [
+        p_a_verify.load_or_ingest(
+            l,
+            (lambda l=l: preps_a[l]) if l == 0 else (lambda: (_ for _ in ()).throw(AssertionError("layer 1 must reuse A"))),
+            device=torch.device("cpu"),
+        )
+        for l in range(L)
+    ]
+    p_a_verify.finalize()
+    p_a_verify.close()
+    for l in range(L):
+        assert torch.equal(scales_a_reused[l].a1_gscale, preps_a[l]._impl.a1_gscale)
+        assert torch.equal(scales_a_reused[l].w2_alphas, preps_a[l]._impl.w2_alphas)
+
+    # 3. Complete full rebuild of checkpoint B in the same extents_dir (replacing A's scales and segments).
+    p_b1 = TieredExpertExtentPacker(_cfg(key_b))
+    scales_b1 = [
+        p_b1.load_or_ingest(l, lambda l=l: preps_b[l], device=torch.device("cpu"))
+        for l in range(L)
+    ]
+    dir_b, segs_b, _ = p_b1.finalize()
+    p_b1.close()
+    assert dir_b != dir_a
+    assert not dir_a.parent.exists()  # superseded generation directory cleaned up after atomic publish
+
+    # 4. Second export of checkpoint B reuses cached scales from B's generation (never stale A scales).
+    p_b2 = TieredExpertExtentPacker(_cfg(key_b))
+    scales_b2 = [
+        p_b2.load_or_ingest(
+            l,
+            (lambda l=l: preps_b[l]) if l == 0 else (lambda: (_ for _ in ()).throw(AssertionError("layer 1 must reuse B"))),
+            device=torch.device("cpu"),
+        )
+        for l in range(L)
+    ]
+    p_b2.finalize()
+    p_b2.close()
+    for l in range(L):
+        assert torch.equal(scales_b1[l].a1_gscale, preps_b[l]._impl.a1_gscale)
+        assert torch.equal(scales_b2[l].a1_gscale, preps_b[l]._impl.a1_gscale)
+        assert torch.equal(scales_b2[l].w1_alphas, preps_b[l]._impl.w1_alphas)
+        assert torch.equal(scales_b2[l].a2_gscale, preps_b[l]._impl.a2_gscale)
+        assert torch.equal(scales_b2[l].w2_alphas, preps_b[l]._impl.w2_alphas)
+        assert not torch.equal(scales_b2[l].a1_gscale, preps_a[l]._impl.a1_gscale)
+
+
+def test_n64_geometry_and_canonical_atom_count_validation(tmp_path: Path):
+    """Reject unaligned N64 geometry (such as 144-row groups) and atoms_per_expert > 254."""
+    assert MAX_CANONICAL_ATOMS_PER_EXPERT == 254
+
+    # 144 rows per group (16-row tail) with K=128 (q_cols=16) previously divided by zero.
+    bad_w = torch.zeros((1, 144, 64), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        repack_w4a8_weight(bad_w, size_n=144, size_k=128, n64_repack=True, group_rows=144)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        unrepack_w4a8_weight(bad_w.view(torch.int32).reshape(1, -1), size_n=144, size_k=128, n64_repack=True, group_rows=144)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        _w4a8_n64_perm_indices(144, 144, 16)
+
+    # K not divisible by 32 (q_cols not multiple of 4), non-divisible group_rows, and non-positive dims.
+    with pytest.raises(ValueError, match="multiple of 4"):
+        _w4a8_n64_perm_indices(64, 64, 2)
+    with pytest.raises(ValueError, match="divisible by group_rows"):
+        _w4a8_n64_perm_indices(96, 64, 4)
+    with pytest.raises(ValueError, match="positive integer"):
+        _w4a8_n64_perm_indices(0, 32, 4)
+
+    # Canonical atoms_per_expert = 255 exceeds uint8 transfer count width (255 + 1 = 256 -> wraps to 0).
+    H, I_atom = 256, 32  # atom_bytes = 2*32*128 + 256*16 = 12288 (3 * 4 KiB)
+    I_local = 255 * I_atom
+    cfg_255 = TieredMoeConfig(
+        num_layers=1, num_experts=1, hidden_size=H, intermediate_size=I_local, top_k=1,
+        extents_dir=tmp_path / "atom255", predictor_mode="none",
+        rank=0, world_size=1, lcm_shards=255,
+    )
+    packer_255 = TieredExpertExtentPacker(cfg_255)
+    prep_255 = _make_fake_w4a8_prepared(
+        w3_u8=torch.zeros((1, I_local, H // 2), dtype=torch.uint8),
+        w1_u8=torch.zeros((1, I_local, H // 2), dtype=torch.uint8),
+        w2_u8=torch.zeros((1, H, I_local // 2), dtype=torch.uint8),
+        w13_sfb=torch.ones((1, 2 * I_local, H // 32), dtype=torch.uint8),
+        w2_sfb=torch.ones((1, H, I_local // 32), dtype=torch.uint8),
+        hidden_size=H, intermediate_size=I_local, n64_repack=False,
+    )
+    with pytest.raises(ValueError, match="exceeds maximum supported count 254"):
+        packer_255.ingest_layer(0, prep_255, device=torch.device("cpu"))
+    packer_255.close()
+
+
+def _lazy_checkpoint_key_gloo_worker(
+    rank: int,
+    world_size: int,
+    rendezvous: str,
+    snap_dir_str: str,
+    kernel_cache_str: str,
+    extents_dir_str: str,
+    out_queue,
+) -> None:
+    import hashlib
+    import torch.distributed as dist
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    digest_calls = 0
+    orig_file_digest = hashlib.file_digest
+
+    def _counting_file_digest(fileobj, digest, *args, **kwargs):
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_file_digest(fileobj, digest, *args, **kwargs)
+
+    hashlib.file_digest = _counting_file_digest
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
+    try:
+        if rank == 0:
+            manifest = inspect_indexed_checkpoint(Path(snap_dir_str))
+        else:
+            # Peer rank intentionally receives an unreadable manifest path: if it tried
+            # to hash locally instead of receiving rank 0's broadcast, it would yield None.
+            manifest = SimpleNamespace(
+                snapshot=Path(snap_dir_str).parent / "missing_peer_snapshot",
+                shards=(SimpleNamespace(path="model.safetensors", header_sha256="peer"),),
+            )
+        # 1. Resident non-shared configure must perform zero shard reads on every rank.
+        res_att = TieredMoeAttachment.configure(
+            TieredMoeOffloadParameters(enabled=False, extents_dir=None),
+            model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+            intermediate_size=128, top_k=2, kernel_cache=Path(kernel_cache_str),
+            manifest=manifest, group=dist.group.WORLD, rank=rank, world_size=world_size,
+        )
+        reads_after_resident = digest_calls
+        # 2. Shared/offload configure must hash only on rank 0 and broadcast to peers.
+        off_att = TieredMoeAttachment.configure(
+            TieredMoeOffloadParameters(enabled=True, predictor_mode="none", extents_dir=extents_dir_str),
+            model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+            intermediate_size=128, top_k=2, kernel_cache=Path(kernel_cache_str),
+            manifest=manifest, group=dist.group.WORLD, rank=rank, world_size=world_size,
+        )
+        out_queue.put((
+            rank,
+            res_att.enabled,
+            res_att.shares_resident_slabs,
+            reads_after_resident,
+            digest_calls,
+            off_att.config.checkpoint_key if off_att.config is not None else None,
+        ))
+    finally:
+        hashlib.file_digest = orig_file_digest
+        dist.destroy_process_group()
+
+
+def test_checkpoint_key_lazy_for_resident_and_rank0_broadcast_for_tp(tmp_path: Path, monkeypatch):
+    """Resident non-shared exports read zero shard bytes; multi-rank offload hashes only on rank 0."""
+    import hashlib
+    import multiprocessing as mp
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    snap = tmp_path / "ckpt"
+    _write_minimal_safetensors(snap / "model.safetensors", {"w": bytes(range(64))})
+    manifest = inspect_indexed_checkpoint(snap)
+
+    calls = 0
+    orig_file_digest = hashlib.file_digest
+
+    def _counting_file_digest(fileobj, digest, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_file_digest(fileobj, digest, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "file_digest", _counting_file_digest)
+
+    # 1. Resident non-shared configure skips checkpoint hashing completely (0 file reads).
+    att_res = TieredMoeAttachment.configure(
+        TieredMoeOffloadParameters(enabled=False, extents_dir=None),
+        model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+        intermediate_size=128, top_k=2, kernel_cache=tmp_path / "kcache",
+        manifest=manifest,
+    )
+    assert not att_res.enabled and not att_res.shares_resident_slabs
+    assert calls == 0
+
+    # 2. Single-rank offload lazily computes sha256:... and sanitizes ':' in default extents_dir.
+    att_off = TieredMoeAttachment.configure(
+        TieredMoeOffloadParameters(enabled=True, predictor_mode="none"),
+        model_tag="deepseek41", num_layers=1, num_experts=4, hidden_size=256,
+        intermediate_size=128, top_k=2, kernel_cache=tmp_path / "kcache",
+        manifest=manifest,
+    )
+    assert calls == 1
+    assert att_off.config is not None
+    expected_key = att_off.config.checkpoint_key
+    assert expected_key is not None and expected_key.startswith("sha256:")
+    assert ":" not in att_off.config.extents_dir.name
+    assert expected_key.replace(":", "-") in att_off.config.extents_dir.name
+
+    # 3. Two-rank Gloo group hashes once on rank 0 and broadcasts the exact key to rank 1.
+    ctx = mp.get_context("spawn")
+    out_q = ctx.Queue()
+    rendezvous = (tmp_path / "gloo_rendezvous").as_uri()
+    procs = [
+        ctx.Process(
+            target=_lazy_checkpoint_key_gloo_worker,
+            args=(
+                rank, 2, rendezvous, str(snap),
+                str(tmp_path / f"kcache_r{rank}"), str(tmp_path / "shared_ext"), out_q,
+            ),
+        )
+        for rank in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=60)
+        assert p.exitcode == 0, f"worker process exited with {p.exitcode}"
+
+    results = {}
+    for _ in range(2):
+        rank, res_en, res_share, reads_res, reads_total, key = out_q.get(timeout=10)
+        results[rank] = (res_en, res_share, reads_res, reads_total, key)
+
+    assert results[0] == (False, False, 0, 1, expected_key)
+    assert results[1] == (False, False, 0, 0, expected_key)
+
+

@@ -23,7 +23,19 @@ void tiered_moe_init(
     torch::Tensor ram_owner, torch::Tensor ram_last_use,
     torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
     torch::Tensor status_out,
-    int L, int E, int64_t slab_bytes, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max
+    int L, int E, int64_t slab_bytes, int max_vram_slots, int max_ram_slots, int min_bypass, int s_active_max,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    c10::optional<torch::Tensor> device_pool = c10::nullopt,
+    c10::optional<torch::Tensor> stg_w1 = c10::nullopt,
+    c10::optional<torch::Tensor> stg_w2 = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    int64_t b_w1 = 0, int64_t b_w2 = 0, int hidden_size = 0, int i_atom = 0, int n64_repack = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_demand_and_remap(
@@ -42,7 +54,16 @@ void tiered_moe_demand_and_remap(
     torch::Tensor out_local_ids, torch::Tensor out_weights,
     torch::Tensor active_count, torch::Tensor active_expert_ids,
     torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
-    int layer, int E, int S_active, int tile_start, int tile_end
+    int layer, int E, int S_active, int tile_start, int tile_end,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_demand_and_wait(
@@ -61,7 +82,16 @@ void tiered_moe_demand_and_wait(
     torch::Tensor out_local_ids, torch::Tensor out_weights,
     torch::Tensor active_count, torch::Tensor active_expert_ids,
     torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
-    int layer, int E, int S_active, int tile_start, int tile_end
+    int layer, int E, int S_active, int tile_start, int tile_end,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_wait_and_gather(
@@ -76,7 +106,15 @@ void tiered_moe_wait_and_gather(
     torch::Tensor stg_w1, torch::Tensor stg_w2, torch::Tensor stg_w1s, torch::Tensor stg_w2s,
     torch::Tensor stg_a1g, torch::Tensor stg_w1a, torch::Tensor stg_a2g, torch::Tensor stg_w2a,
     torch::Tensor layer_a1g, torch::Tensor layer_w1a, torch::Tensor layer_a2g, torch::Tensor layer_w2a,
-    int layer, int E, int64_t slab_bytes, int64_t b_w1, int64_t b_w2, int64_t b_w1s, int64_t b_w2s
+    int layer, int E, int64_t slab_bytes, int64_t b_w1, int64_t b_w2, int64_t b_w1s, int64_t b_w2s,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    int hidden_size = 0, int i_atom = 0, int n64_repack = 0
 );
 
 void tiered_moe_wait_only(
@@ -88,7 +126,12 @@ void tiered_moe_wait_only(
     torch::Tensor ram_owner, torch::Tensor ram_slot_comp,
     torch::Tensor active_count, torch::Tensor active_expert_ids,
     torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
-    int layer, int E
+    int layer, int E,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt
 );
 
 void tiered_moe_prefill_plan(
@@ -105,7 +148,16 @@ void tiered_moe_prefill_plan(
     torch::Tensor slot_map, torch::Tensor active_flag,
     torch::Tensor cold_experts, torch::Tensor cold_count,
     torch::Tensor wave_slots, torch::Tensor wave_comp, torch::Tensor wave_cookies, torch::Tensor wave_rslots,
-    int layer, int E, int wave_cap
+    int layer, int E, int wave_cap,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    c10::optional<torch::Tensor> wave_n_cmds = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_prefill_wave_prepare(
@@ -118,7 +170,15 @@ void tiered_moe_prefill_wave_prepare(
     torch::Tensor slot_map, torch::Tensor active_flag,
     torch::Tensor cold_experts, torch::Tensor cold_count,
     torch::Tensor wave_slots, torch::Tensor wave_comp, torch::Tensor wave_cookies, torch::Tensor wave_rslots,
-    int layer, int E, int wave_idx, int wave_cap
+    int layer, int E, int wave_idx, int wave_cap,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    c10::optional<torch::Tensor> wave_n_cmds = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_prefill_prefetch_tile(
@@ -132,7 +192,15 @@ void tiered_moe_prefill_prefetch_tile(
     torch::Tensor ram_owner, torch::Tensor ram_last_use,
     torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
     torch::Tensor route_ids, c10::optional<torch::Tensor> num_valid_tokens,
-    int layer, int E, int next_tile_start, int next_tile_end
+    int layer, int E, int next_tile_start, int next_tile_end,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_direct_prefetch(
@@ -153,7 +221,15 @@ void tiered_moe_direct_prefetch(
     int tl_dma, int m_dma,
     c10::optional<torch::Tensor> w_router_nvme, c10::optional<torch::Tensor> bias_nvme,
     int tl_nvme, int m_nvme,
-    int spec_width, int is_sigmoid, int max_bg_inflight
+    int spec_width, int is_sigmoid, int max_bg_inflight,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_predict_shadow_recur_and_issue(
@@ -185,7 +261,15 @@ void tiered_moe_predict_shadow_recur_and_issue(
     double inv_h_scale, double gamma_dma, double gamma_nvme,
     double cal_alpha_dma, double cal_beta_dma,
     double cal_alpha_nvme, double cal_beta_nvme,
-    int use_calibrated, int top_k_margin
+    int use_calibrated, int top_k_margin,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
 void tiered_moe_embed_prefetch(
@@ -204,7 +288,44 @@ void tiered_moe_embed_prefetch(
     torch::Tensor fc1_w, torch::Tensor fc1_b, torch::Tensor fc2_w, torch::Tensor fc2_b,
     torch::Tensor w_router_tgt, c10::optional<torch::Tensor> bias_tgt,
     int target_layer, int m_dma, int m_nvme, int spec_width, int is_sigmoid, int max_bg_inflight,
-    double gamma_e, double cal_alpha, double cal_beta, int use_calibrated, int top_k_margin
+    double gamma_e, double cal_alpha, double cal_beta, int use_calibrated, int top_k_margin,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_format = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_needs_unpack = c10::nullopt,
+    int atoms_per_expert = 0, int64_t atom_bytes = 0, int64_t sfb_bytes = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+);
+
+void tiered_moe_unpack_w4a8_from_atoms(
+    torch::Tensor raw_slabs,
+    torch::Tensor dst_w1,
+    torch::Tensor dst_w2,
+    int64_t slab_bytes,
+    int atoms_per_expert,
+    int64_t atom_bytes,
+    int hidden_size,
+    int i_atom,
+    int n64_repack
+);
+
+void tiered_moe_repack_w4a8_resident(
+    torch::Tensor w13_rp,
+    torch::Tensor w2_rp,
+    torch::Tensor scratch_w13,
+    torch::Tensor scratch_w2,
+    int hidden_size,
+    int intermediate_size,
+    int n64_repack,
+    c10::optional<torch::Tensor> repack_needed = c10::nullopt
+);
+
+void tiered_moe_finish_w4a8_repack(
+    torch::Tensor repack_needed,
+    torch::Tensor repack_ready,
+    torch::Tensor repack_status
 );
 
 }  // namespace tiered_moe

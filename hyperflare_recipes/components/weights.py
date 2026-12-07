@@ -1277,6 +1277,8 @@ class DirectWeightLoader:
             self._session.flush()
             down[:, :local].copy_(down_stage)
             for source, values, scales, gains in ((up_gate, w13, s13, g13), (down, w2, s2, g2)):
+                # Per-expert gain uses the local TP shard's amax because each rank transfers
+                # only its intermediate slice; multi-TP exports treat these experts as Opaque.
                 amax = source.abs().amax().float()
                 if not bool(torch.isfinite(amax)):
                     raise ValueError(f"{prefix}: expert {expert} contains nonfinite BF16 weights")
@@ -1632,6 +1634,55 @@ class DirectWeightLoader:
         recorder(prepared)
         _defer_fp4_expert_provenance(prepared, recorder)
         return prepared
+
+    def load_mxfp4_logical_experts(
+        self,
+        prefixes,
+        *,
+        hidden_size: int,
+        intermediate_size: int,
+        intermediate_range=None,
+        projection_names=("w3", "w1", "w2"),
+        weight_name: str = "weight",
+    ):
+        """Load raw packed logical MXFP4 expert weight slices ``(up_u8, gate_u8, down_u8)``.
+
+        Returns three contiguous temporary uint8 tensors on ``self.device`` with shapes
+        ``([E, I_local, H // 2], [E, I_local, H // 2], [E, H, I_local // 2])`` holding exact
+        checkpoint bytes before b12x W4A8 MMA repacking.
+        """
+        import torch
+
+        self._require_open()
+        prefixes = tuple(prefixes)
+        if not prefixes or len(projection_names) != 3:
+            raise ValueError(
+                "logical MXFP4 expert loading requires nonempty prefixes and three projection names"
+            )
+        up_name, gate_name, down_name = projection_names
+        first, last = _aligned_range(intermediate_range, intermediate_size, 32)
+        local, count = last - first, len(prefixes)
+        w3_u8 = torch.empty((count, local, hidden_size // 2), dtype=torch.uint8, device=self.device)
+        w1_u8 = torch.empty((count, local, hidden_size // 2), dtype=torch.uint8, device=self.device)
+        w2_u8 = torch.empty((count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
+        for index, prefix in enumerate(prefixes):
+            for projection, destination, rows, columns in (
+                (up_name, w3_u8[index], intermediate_size, hidden_size),
+                (gate_name, w1_u8[index], intermediate_size, hidden_size),
+                (down_name, w2_u8[index], hidden_size, intermediate_size),
+            ):
+                source = self._sources[f"{prefix}.{projection}.{weight_name}"]
+                if source.dtype == torch.int8:
+                    source = source.view(torch.uint8)
+                if source.dtype != torch.uint8 or source.shape != (rows, columns // 2):
+                    raise ValueError(f"{prefix}.{projection}: packed MXFP4 weight geometry mismatch")
+                self._copy(
+                    destination,
+                    source[:, first // 2 : last // 2] if projection == down_name else source[first:last],
+                    numeric=False,
+                )
+        self._session.flush()
+        return w3_u8, w1_u8, w2_u8
 
     def load_mxfp4_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,

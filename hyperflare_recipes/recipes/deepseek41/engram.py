@@ -72,6 +72,7 @@ class Tables:
     columns: torch.Tensor
     readiness_runtime: object = None
     prefetch_mailboxes: dict = field(default_factory=dict)
+    lcm_shards: int | None = None
 
     @property
     def staged_heads(self) -> int:
@@ -82,7 +83,8 @@ class Tables:
         return 24
 
     @classmethod
-    def prepare(cls, manifest, config, *, tokens, device, sequence, frame, host_allocator, progress=None, shard=None):
+    def prepare(cls, manifest, config, *, tokens, device, sequence, frame, host_allocator, progress=None, shard=None,
+                lcm_shards=None):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
@@ -114,7 +116,7 @@ class Tables:
                     pair.append(FileSource(manifest.snapshot / metadata.shard, metadata.offset, rows * columns))
                 sources[layer] = tuple(pair)
                 partition = EmbeddingHeadPartition.for_rank(geometry.offsets[index], rows,
-                                                            shard.rank, shard.world_size)
+                                                            shard.rank, shard.world_size, lcm_shards=lcm_shards)
                 row_mapping[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64, device=device)
                 if compact_heads:
                     inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index,
@@ -129,10 +131,11 @@ class Tables:
                     )
                     prefetch_mailboxes[layer].host_view.zero_()
             stage.update(f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in checkpoint spans")
-        columns = persistent_copy(torch.tensor([head * 256 + column for head in range(shard.rank, 24, shard.world_size)
+        rank_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size, lcm_shards=lcm_shards)
+        columns = persistent_copy(torch.tensor([head * 256 + column for head in rank_heads
                                 for column in range(256)], dtype=torch.int64, device=device))
         return cls(geometry, tuple(token_map), sources, inputs, mailboxes, sequence, shard, row_mapping, columns,
-                   prefetch_mailboxes=prefetch_mailboxes)
+                   prefetch_mailboxes=prefetch_mailboxes, lcm_shards=lcm_shards)
 
     @cached_property
     def device_token_map(self):
@@ -165,10 +168,12 @@ class Tables:
 
     def partition(self, ordinal, rank):
         return EmbeddingHeadPartition.for_rank(self.geometry.offsets[ordinal],
-            self.geometry.num_embeddings[ordinal], rank, self.shard.world_size)
+            self.geometry.num_embeddings[ordinal], rank, self.shard.world_size, lcm_shards=self.lcm_shards)
 
     def export_metadata(self):
         """Describe table geometry and checkpoint spans for native publication."""
+        buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, self.shard.world_size, self.lcm_shards)
+        buckets_per_rank = buckets // self.shard.world_size
         tables = []
         for ordinal, layer in enumerate(self.geometry.layer_ids):
             table = dict(layer=layer, rows=self.geometry.num_embeddings[ordinal],
@@ -180,16 +185,21 @@ class Tables:
             offsets = [0] * 24
             first = 0
             shards = []
-            for rank in range(self.shard.world_size):
-                partition = self.partition(ordinal, rank)
+            for bucket, partition in enumerate(
+                EmbeddingHeadPartition.lcm_buckets(
+                    self.geometry.offsets[ordinal],
+                    self.geometry.num_embeddings[ordinal],
+                    buckets,
+                )
+            ):
                 for head in partition.heads:
                     offsets[head] = first + partition.row_mapping[head][2]
-                planes = dict(rank=rank, first_row=first, rows=partition.rows)
+                planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
                 for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
                     planes[name] = [dict(path=str(source.path), offset=source.offset + start * width,
                                          nbytes=(end - start) * width)
                                     for start, end in partition.source_rows]
-                if self.shard.world_size == 1:
+                if buckets == 1:
                     table.update(weights=planes["weights"], scales=planes["scales"])
                 else:
                     shards.append(planes)

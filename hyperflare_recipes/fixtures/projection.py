@@ -76,7 +76,7 @@ class Inputs:
 
 def input_factory(source, output, *, storage=None, session=None):
     def allocate():
-        with (nullcontext() if storage is None else storage.transient()):
+        with (nullcontext() if storage is None else storage.transient(allow_pinned=True)):
             return Inputs(source, output, reuse_disposable=storage is not None)
 
     return candidate_inputs(allocate, session=session)
