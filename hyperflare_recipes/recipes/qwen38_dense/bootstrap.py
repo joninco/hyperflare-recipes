@@ -26,6 +26,24 @@ from ignition.components.capacity import (
     parallel_speculative_shapes, batch_capacities, prefill_capacities,
     request_capacity, speculative_token_capacity, serving_modes,
 )
+from hyperflare_recipes.components.mixed_batch import (
+    MixedInitPartitions,
+    PreparedMixedBatch,
+    PreparedMixedGeneration,
+    mixed_catalog_shapes,
+    mixed_forward_inputs,
+    mixed_graph_name,
+    mixed_sample_rows,
+    mixed_token_capacity,
+    non_mixed_forward_inputs,
+)
+from hyperflare_recipes.components.packed_prefill import (
+    packed_prefill_graph_name,
+    packed_prefill_max_batch,
+    packed_prefill_max_tokens,
+    packed_prefill_shapes as _packed_prefill_shapes,
+    require_packed_prefill_support,
+)
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, RotaryBatchInputs, prepare_batch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -96,6 +114,52 @@ class PreparationConfig(BasePreparationConfig):
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
+    @property
+    def packed_prefill(self) -> bool:
+        return self.parameters.packed_prefill.enabled
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        if self.benchmark_selection is not None:
+            return ()
+        return _packed_prefill_shapes(
+            enabled=self.packed_prefill,
+            max_active=self.max_active,
+            request_capacity=request_capacity(self.max_active),
+            prefill_chunk_size=self.prefill_chunk_size,
+        )
+
+    @property
+    def packed_prefill_max_tokens(self) -> int:
+        return packed_prefill_max_tokens(self.packed_prefill_shapes)
+
+    @property
+    def packed_prefill_max_batch(self) -> int:
+        return packed_prefill_max_batch(self.packed_prefill_shapes)
+
+    @property
+    def mixed_prefill(self) -> bool:
+        return self.parameters.mixed_prefill is not None and self.parameters.mixed_prefill.enabled
+
+    @property
+    def mixed_shapes(self) -> tuple[tuple[bool, int, int, int], ...]:
+        if self.benchmark_selection is not None:
+            return ()
+        return mixed_catalog_shapes(
+            self.parameters.mixed_prefill,
+            max_concurrency=self.max_active,
+            prefill_chunk=self.prefill_chunk_size,
+            speculation=self.parameters.speculation,
+        )
+
+    @property
+    def mixed_max_tokens(self) -> int:
+        return max((mixed_token_capacity(b, w, p) for _, b, w, p in self.mixed_shapes), default=0)
+
+    @property
+    def mixed_max_samples(self) -> int:
+        return max((mixed_sample_rows(b, w) for _, b, w, _ in self.mixed_shapes), default=0)
+
     def __post_init__(self):
         if not isinstance(self.parameters, Qwen38DenseParameters):
             raise TypeError("Qwen 3.8 Dense PreparationConfig requires Qwen38DenseParameters")
@@ -131,6 +195,11 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Qwen dense context must be 128-aligned in [128,262144]")
         if not 128 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 128:
             raise ValueError("Qwen dense prefill chunk must be 128-aligned and fit the context")
+        require_packed_prefill_support(self.packed_prefill)
+        if self.mixed_prefill and self.mtp:
+            raise ValueError("--mixed-prefill on qwen38_dense requires --no-speculation")
+        if self.mixed_prefill and self.benchmark_selection is not None:
+            raise ValueError("benchmark preparation does not support --mixed-prefill")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if type(self.mtp) is not bool:
@@ -281,12 +350,18 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
         inputs = (RotaryBatchInputs if patches else BatchInputs).allocate(
-            max(config.prefill_chunk_size, slots), blocks, device, capacity=slots)
+            max(config.prefill_chunk_size, decode_tokens, config.mixed_max_tokens, slots),
+            blocks,
+            device,
+            capacity=slots,
+            mixed=config.mixed_prefill,
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = None
         identity = session_identity(config=weights.config.text,
             headers=[s.header_sha256 for s in manifest.shards],
@@ -308,12 +383,16 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                                  restore=pool.clear_for_preparation)
         arena = ScratchArena(device)
         session.register_scratch(arena)
-        prefill_storage = Scratch.allocate(config.prefill_chunk_size, 1, weights.config, device)
+        prefill_storage = Scratch.allocate(
+            config.prefill_chunk_size, max(1, config.packed_prefill_max_batch), weights.config, device
+        )
         decode_storage = Scratch.allocate(decode_tokens, config.decode_samples, weights.config, device)
         vision_state = vision_inputs = vision_prefill = None
         if patches:
             vision_inputs = VisionInputs.allocate(device)
-            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            vision_prefill = PrefillVisionInputs.allocate(
+                max(config.prefill_chunk_size, config.mixed_max_tokens), device
+            )
             vision_state = VisionState(inputs, vision_prefill, requests, image_token=IMAGE_TOKEN_ID,
                 features=FEATURES, hidden=weights.config.hidden, image_slots=config.image_concurrency)
         buffers = dict(inputs.buffers(), **commands.buffers(),
@@ -345,15 +424,24 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     modes = (config.mtp,) if config.benchmark_selection is not None else serving_modes(config.mtp, config.mtp_only)
     prefill_only = config.benchmark_selection is not None and config.benchmark_selection.prefill_chunk
     with phase(progress, "Construct graph catalog"):
-        def add(name, forward, kind, rows, tokens, fields, enabled, packed=0):
+        def add(name, forward, kind, rows, tokens, fields, enabled, packed=0, prefill=0):
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
             forwards[name] = forward
-            signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled, packed_token_capacity=packed)
+            signatures[name] = GraphSignature(
+                kind,
+                rows,
+                tokens,
+                tuple(fields),
+                speculation_enabled=enabled,
+                prefill_capacity=prefill,
+                packed_token_capacity=packed,
+            )
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
-        decode_inputs = tuple(name for name in forward_inputs if name != "prefill_positions")
+        forward_inputs = non_mixed_forward_inputs(inputs)
+        decode_inputs = non_mixed_forward_inputs(inputs, exclude=("prefill_positions",))
+        mixed_inputs = mixed_forward_inputs(inputs)
         for enabled in modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -386,6 +474,132 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                         fields = forward_inputs if mode == "prefill" else decode_inputs
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                             (*fields, *(vision_prefill.buffers() if prefill_vision is not None else ())), enabled)
+            for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
+                name = packed_prefill_graph_name(batch_rows, req_tokens, packed_tokens, suffix=suffix)
+                m = Metadata.allocate(
+                    packed_tokens,
+                    batch_rows,
+                    blocks,
+                    device,
+                    samples=batch_rows,
+                    max_query_tokens=req_tokens,
+                )
+                scratch = prefill_storage.rows(packed_tokens, batch_rows)
+                decoder = PreparedDecoder(
+                    mode_weights,
+                    scratch,
+                    m,
+                    pool,
+                    mode="prefill",
+                    scoring=None,
+                    vocabulary_runtime=None,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name,
+                    workspace=arena,
+                    vision_state=None,
+                    sample=True,
+                )
+                batch = prepare_batch(
+                    inputs,
+                    requests,
+                    m,
+                    mode="prefill",
+                    shard=weights.shard,
+                    pool=pool,
+                    validate_prefill=None,
+                )
+                context = partial(PreparedContext, runtime=None, coordinator=None, compact_prefill=False) if enabled else None
+                forward = PreparedGeneration(
+                    decoder,
+                    batch,
+                    completion,
+                    frame,
+                    sequence,
+                    runtime=None,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".generation",
+                    workspace=arena,
+                    context_factory=context,
+                    sample=True,
+                    absorb_context=enabled,
+                )
+                add(name, forward, "terminal_prefill", batch_rows, req_tokens, forward_inputs, enabled, packed=packed_tokens)
+        for enabled, batch_rows, width, prefill_tokens in sorted(
+            config.mixed_shapes,
+            key=lambda shape: (mixed_token_capacity(shape[1], shape[2], shape[3]), shape[1], shape[2]),
+            reverse=True,
+        ):
+            if width != 1:
+                raise ValueError("Qwen 3.8 Dense MIXED graphs support width 1 only")
+            name = mixed_graph_name(batch_rows, width, prefill_tokens)
+            mixed_tokens = mixed_token_capacity(batch_rows, width, prefill_tokens)
+            sample_count = mixed_sample_rows(batch_rows, width)
+            m = Metadata.allocate(
+                mixed_tokens,
+                batch_rows,
+                blocks,
+                device,
+                samples=sample_count,
+                max_query_tokens=prefill_tokens,
+            )
+            scratch = Scratch.allocate(mixed_tokens, sample_count, weights.config, device)
+            gdn_partitions = MixedInitPartitions.for_gdn(
+                prompt_tokens=prefill_tokens,
+                decode_rows=batch_rows,
+                decode_tokens=batch_rows,
+                prompt_scratch=prefill_storage.gdn,
+                decode_scratch=decode_storage.gdn,
+                device=device,
+            )
+            decoder = PreparedDecoder(
+                replace(weights, draft=None),
+                scratch,
+                m,
+                pool,
+                mode="extend",
+                scoring=None,
+                vocabulary_runtime=None,
+                coordinator=coordinator,
+                session=session,
+                name=name,
+                workspace=arena,
+                vision_state=vision_state,
+                sample=True,
+                partitions=gdn_partitions,
+            )
+            mixed_batch = PreparedMixedBatch(
+                inputs,
+                requests,
+                batch=batch_rows,
+                width=1,
+                prefill=prefill_tokens,
+                blocks=blocks,
+                shard=weights.shard,
+                pool=pool,
+                vision_state=vision_state,
+                build_partitions=True,
+            )
+            prompt_completion, decode_completion = mixed_completions
+            forward = PreparedMixedGeneration(
+                decoder,
+                mixed_batch,
+                completion,
+                prompt_completion,
+                decode_completion,
+                frame,
+                sequence,
+                runtime=None,
+                vocabulary_runtime=None,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".generation",
+                save_last_hidden=True,
+                pass_partitions=True,
+            )
+            fields = (*mixed_inputs, *(vision_prefill.buffers() if vision_prefill is not None else ()))
+            add(name, forward, "mixed", batch_rows, 1, fields, enabled, prefill=prefill_tokens)
         vision_owners = ()
         if patches:
             vision_fields = (*vision_inputs.buffers(), "vision_feature_slot")
@@ -448,7 +662,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         stream=stream, pool=graph_pool, collective=None, coordinator=coordinator,
         compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
         retain_graphs=config.retain_graphs, materialize=pool.clear_for_preparation, warmup_storage=core_storage,
-        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "init", "restore", "snapshot", "vision"))
+        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "init", "restore", "snapshot", "vision"))
     for study in studies.values():
         study.capture(session=session, device=device, stream=stream, pool=graph_pool,
             compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,

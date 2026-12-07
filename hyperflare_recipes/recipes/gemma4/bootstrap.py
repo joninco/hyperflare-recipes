@@ -22,6 +22,23 @@ from ignition.components.capacity import (
     speculative_token_capacity,
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.mixed_batch import (
+    PreparedMixedBatch,
+    PreparedMixedGeneration,
+    mixed_catalog_shapes,
+    mixed_forward_inputs,
+    mixed_graph_name,
+    mixed_sample_rows,
+    mixed_token_capacity,
+    non_mixed_forward_inputs,
+)
+from hyperflare_recipes.components.packed_prefill import (
+    packed_prefill_graph_name,
+    packed_prefill_max_batch,
+    packed_prefill_max_tokens,
+    packed_prefill_shapes as _packed_prefill_shapes,
+    require_packed_prefill_support,
+)
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -60,7 +77,7 @@ from .config import PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
 from .pool import ContinuationPool, continuation_layout, page_bytes
-from .speculative import PreparedContext, PreparedRound
+from .speculative import PreparedContext, PreparedMixedRound, PreparedRound
 from .weights import ModelWeights
 from .recipe import Gemma4Parameters, RECIPE
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -83,6 +100,49 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def native_dense_activations(self) -> bool:
         return self.parameters.native_dense_activations.enabled
+
+    @property
+    def packed_prefill(self) -> bool:
+        return self.parameters.packed_prefill.enabled
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        return _packed_prefill_shapes(
+            enabled=self.packed_prefill,
+            max_active=self.max_active,
+            request_capacity=request_capacity(self.max_active),
+            prefill_chunk_size=self.prefill_chunk_size,
+        )
+
+    @property
+    def packed_prefill_max_tokens(self) -> int:
+        return packed_prefill_max_tokens(self.packed_prefill_shapes)
+
+    @property
+    def packed_prefill_max_batch(self) -> int:
+        return packed_prefill_max_batch(self.packed_prefill_shapes)
+
+    @property
+    def mixed_prefill(self) -> bool:
+        return self.parameters.mixed_prefill is not None and self.parameters.mixed_prefill.enabled
+
+    @property
+    def mixed_shapes(self) -> tuple[tuple[bool, int, int, int], ...]:
+        spec = self.parameters.speculation if self.draft_checkpoint is not None else None
+        return mixed_catalog_shapes(
+            self.parameters.mixed_prefill,
+            max_concurrency=self.max_active,
+            prefill_chunk=self.prefill_chunk_size,
+            speculation=spec,
+        )
+
+    @property
+    def mixed_max_tokens(self) -> int:
+        return max((mixed_token_capacity(b, w, p) for _, b, w, p in self.mixed_shapes), default=0)
+
+    @property
+    def mixed_max_samples(self) -> int:
+        return max((mixed_sample_rows(b, w) for _, b, w, _ in self.mixed_shapes), default=0)
 
     @property
     def speculative_shapes(self):
@@ -136,6 +196,7 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Gemma 4 context must be 128-aligned in [128,262144]")
         if not 128 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 128:
             raise ValueError("Gemma 4 prefill chunk must be 128-aligned and fit the context")
+        require_packed_prefill_support(self.packed_prefill)
         if type(self.minimum_pages) is not int or self.minimum_pages <= 0:
             raise ValueError("minimum page capacity must be a positive integer")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
@@ -200,7 +261,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         raise ValueError("snapshot budget must hold a complete Gemma 4 continuation")
     slots, blocks = request_capacity(config.max_active), effective_context // PAGE_TOKENS
     decode_tokens = config.decode_tokens
-    tokens = max(config.prefill_chunk_size, decode_tokens)
+    tokens = max(config.prefill_chunk_size, decode_tokens, config.mixed_max_tokens)
+    sample_rows = max(decode_tokens, config.packed_prefill_max_batch, config.mixed_max_samples)
     state_rows = slots + snapshots
     prep_pages = config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
     # Development serving keeps this bounded cache; exported cores size KV from the serving host's memory.
@@ -222,18 +284,19 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots, mixed=config.mixed_prefill)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        mixed_completions = (completion.private(), completion.private()) if config.mixed_shapes else None
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = None
         local_vocab = weights.config.vocabulary_partition(shard)[2]
         if coordinator is not None and coordinator.spans_hosts:
-            gather_bytes = decode_tokens * local_vocab * 2
+            gather_bytes = sample_rows * local_vocab * 2
             collective = prefill_collective = vocabulary_collective = create_roce_runtime(
                 group,
                 device,
@@ -252,14 +315,14 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             prefill_collective = create_dma_all_reduce_runtime(
                 group,
                 device,
-                max_tokens=config.prefill_chunk_size,
+                max_tokens=max(config.prefill_chunk_size, config.mixed_max_tokens),
                 hidden_size=weights.config.hidden,
                 ipc=ipc,
             )
             vocabulary_collective = create_all_gather_runtime(
                 group,
                 device,
-                max_rows=decode_tokens,
+                max_rows=sample_rows,
                 columns=local_vocab * shard.world_size,
                 ipc=ipc,
             )
@@ -350,20 +413,34 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     )
     modes = serving_modes(drafting, config.mtp_only)
     count = (
-        len(modes) * (prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + 4 * len(batch_sizes))
+        len(modes) * (
+            prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities)
+            + len(config.packed_prefill_shapes)
+            + 4 * len(batch_sizes)
+        )
         + (len(batch_sizes) if False in modes else 0)
         + len(config.speculative_shapes)
+        + len(config.mixed_shapes)
     )
     with phase(progress, "Construct graph catalog", total=count) as stage:
-        def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False):
+        def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False, packed=0, prefill=0):
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
             forwards[name] = forward
-            signatures[name] = GraphSignature(kind, rows, tokens_count, tuple(fields), speculation_enabled=enabled)
+            signatures[name] = GraphSignature(
+                kind,
+                rows,
+                tokens_count,
+                tuple(fields),
+                speculation_enabled=enabled,
+                prefill_capacity=prefill,
+                packed_token_capacity=packed,
+            )
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = non_mixed_forward_inputs(inputs)
+        mixed_inputs = mixed_forward_inputs(inputs)
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, draft=None)
             suffix = "-no-mtp" if drafting and not enabled else ""
@@ -417,12 +494,164 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             forward_inputs,
                             enabled=enabled,
                         )
+            for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
+                name = packed_prefill_graph_name(batch_rows, req_tokens, packed_tokens, suffix=suffix)
+                m = Metadata.allocate(
+                    packed_tokens,
+                    batch_rows,
+                    blocks,
+                    device,
+                    samples=batch_rows,
+                    max_query_tokens=req_tokens,
+                )
+                scratch = Scratch.allocate(
+                    packed_tokens,
+                    batch_rows,
+                    weights.config,
+                    shard=shard,
+                    device=device,
+                    examples=examples,
+                )
+                decoder = PreparedDecoder(
+                    mode_weights,
+                    scratch,
+                    m,
+                    pool,
+                    mode="prefill",
+                    scoring=None,
+                    runtime=prefill_collective if packed_tokens >= 1024 else collective,
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name,
+                    workspace=arena,
+                    examples=examples,
+                    sample=True,
+                )
+                batch = PreparedBatch(inputs, requests, m, mode="prefill", shard=weights.shard, pool=pool)
+                forward = PreparedGeneration(
+                    decoder,
+                    batch,
+                    completion,
+                    frame,
+                    sequence,
+                    runtime=collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".generation",
+                    workspace=arena,
+                    context_factory=PreparedContext if enabled else None,
+                    sample=True,
+                    absorb_context=enabled,
+                )
+                add(
+                    name,
+                    forward,
+                    "terminal_prefill",
+                    batch_rows,
+                    req_tokens,
+                    forward_inputs,
+                    enabled=enabled,
+                    packed=packed_tokens,
+                )
         if speculation is not None:
             for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                 name = f"speculative{batch}x{width}"
                 forward = PreparedRound(speculation, batch, width, name)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, enabled=True)
+        for enabled, batch_rows, width, prefill_tokens in sorted(
+            config.mixed_shapes,
+            key=lambda shape: (mixed_token_capacity(shape[1], shape[2], shape[3]), shape[1], shape[2]),
+            reverse=True,
+        ):
+            suffix = "-no-mtp" if drafting and not enabled else ""
+            name = mixed_graph_name(batch_rows, width, prefill_tokens, suffix=suffix)
+            prompt_completion, decode_completion = mixed_completions
+            if width == 1:
+                mode_weights = weights if enabled else replace(weights, draft=None)
+                mixed_tokens = mixed_token_capacity(batch_rows, width, prefill_tokens)
+                sample_count = mixed_sample_rows(batch_rows, width)
+                m = Metadata.allocate(
+                    mixed_tokens,
+                    batch_rows,
+                    blocks,
+                    device,
+                    samples=sample_count,
+                    max_query_tokens=prefill_tokens,
+                )
+                scratch = Scratch.allocate(
+                    mixed_tokens,
+                    sample_count,
+                    weights.config,
+                    shard=shard,
+                    device=device,
+                    examples=examples,
+                )
+                decoder = PreparedDecoder(
+                    mode_weights,
+                    scratch,
+                    m,
+                    pool,
+                    mode="extend",
+                    scoring=None,
+                    runtime=prefill_collective if mixed_tokens >= 1024 else collective,
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name,
+                    workspace=arena,
+                    examples=examples,
+                    sample=True,
+                )
+                mixed_batch = PreparedMixedBatch(
+                    inputs,
+                    requests,
+                    batch=batch_rows,
+                    width=1,
+                    prefill=prefill_tokens,
+                    blocks=blocks,
+                    shard=weights.shard,
+                    pool=pool,
+                    build_partitions=False,
+                )
+                forward = PreparedMixedGeneration(
+                    decoder,
+                    mixed_batch,
+                    completion,
+                    prompt_completion,
+                    decode_completion,
+                    frame,
+                    sequence,
+                    runtime=collective,
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".generation",
+                    save_last_hidden=True,
+                    pass_partitions=False,
+                )
+            else:
+                forward = PreparedMixedRound(
+                    speculation,
+                    batch_rows,
+                    width,
+                    prefill_tokens,
+                    name,
+                    prompt_completion=prompt_completion,
+                    decode_completion=decode_completion,
+                )
+                forward.prepare()
+            add(
+                name,
+                forward,
+                "mixed",
+                batch_rows,
+                width,
+                mixed_inputs,
+                enabled=enabled,
+                prefill=prefill_tokens,
+            )
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -502,7 +731,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         retain_graphs=config.retain_graphs,
         materialize=materialize,
         warmup_storage=core_storage,
-        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "init", "restore", "snapshot"),
+        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "init", "restore", "snapshot"),
     )
     session.freeze()
     pool.clear_for_preparation()

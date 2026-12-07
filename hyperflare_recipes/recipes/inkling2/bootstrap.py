@@ -15,6 +15,13 @@ import torch
 
 from ignition.components.capacity import batch_capacities, prefill_capacities, request_capacity, image_capacity, parallel_speculative_shapes, serving_modes
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.packed_prefill import (
+    packed_prefill_graph_name,
+    packed_prefill_max_batch,
+    packed_prefill_max_tokens,
+    packed_prefill_shapes as _packed_prefill_shapes,
+    require_packed_prefill_support,
+)
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -124,6 +131,29 @@ class PreparationConfig(BasePreparationConfig):
     def row_shard_prefill(self) -> bool:
         return bool(self.parameters.row_shard_prefill)
 
+    @property
+    def packed_prefill(self) -> bool:
+        return self.parameters.packed_prefill.enabled
+
+    @property
+    def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        if self.benchmark_selection is not None:
+            return ()
+        return _packed_prefill_shapes(
+            enabled=self.packed_prefill,
+            max_active=self.max_active,
+            request_capacity=request_capacity(self.max_active),
+            prefill_chunk_size=self.prefill_chunk_size,
+        )
+
+    @property
+    def packed_prefill_max_tokens(self) -> int:
+        return packed_prefill_max_tokens(self.packed_prefill_shapes)
+
+    @property
+    def packed_prefill_max_batch(self) -> int:
+        return packed_prefill_max_batch(self.packed_prefill_shapes)
+
     def __post_init__(self):
         if not isinstance(self.parameters, Inkling2Parameters):
             raise TypeError("Inkling 2 PreparationConfig requires Inkling2Parameters")
@@ -141,6 +171,7 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Inkling 2 context must be 128-aligned in [128, 1048576]")
         if not PAGE_TOKENS <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % PAGE_TOKENS:
             raise ValueError("Inkling 2 prefill chunks must be 128-aligned and fit the context")
+        require_packed_prefill_support(self.packed_prefill)
         if self.prompt_logprobs:
             raise ValueError("Inkling 2 does not capture prompt scoring graphs")
         if self.decoder_layers is not None and (type(self.decoder_layers) is not int or not 6 <= self.decoder_layers <= 48):
@@ -433,7 +464,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     forwards, signatures = {}, {}
     prefills, batches = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
     examples = {}
-    prefill_storage = Scratch.allocate(model, shard, config.prefill_chunk_size, 1, device)
+    prefill_storage = Scratch.allocate(
+        model, shard, config.prefill_chunk_size, max(1, config.packed_prefill_max_batch), device
+    )
     decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
     collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
                        vision_state=vision_state, examples=examples, row_shard_prefill=config.row_shard_prefill)
@@ -485,6 +518,56 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             context_factory=ctx_factory, sample=sample, absorb_context=enabled)
                         fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
                         add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled)
+            for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
+                name = packed_prefill_graph_name(batch_rows, req_tokens, packed_tokens, suffix=suffix)
+                m = Metadata.allocate(
+                    packed_tokens,
+                    batch_rows,
+                    blocks,
+                    device,
+                    samples=batch_rows,
+                    max_query_tokens=req_tokens,
+                )
+                packed_collectives = {**collectives, "vision_state": None, "row_shard_prefill": False}
+                decoder = decoder_type(
+                    mode_weights,
+                    None,
+                    prefill_storage.rows(packed_tokens, batch_rows),
+                    m,
+                    pool,
+                    mode="prefill",
+                    session=session,
+                    workspace=arena,
+                    name=name,
+                    sample=True,
+                    **packed_collectives,
+                )
+                batch = PreparedBatch(
+                    inputs,
+                    requests,
+                    m,
+                    mode="prefill",
+                    shard=shard,
+                    pool=pool,
+                    validate_prefill=None,
+                )
+                ctx_factory = prefill_context_factory if enabled else None
+                forward = PreparedGeneration(
+                    decoder,
+                    batch,
+                    completion,
+                    frame,
+                    sequence,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name + ".generation",
+                    workspace=arena,
+                    context_factory=ctx_factory,
+                    sample=True,
+                    absorb_context=enabled,
+                )
+                add(name, forward, "terminal_prefill", batch_rows, req_tokens, forward_inputs, enabled, packed_tokens)
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
             for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):

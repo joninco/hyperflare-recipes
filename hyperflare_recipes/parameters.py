@@ -38,6 +38,30 @@ class NativeDenseActivationsParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class PackedPrefillParameters(ParameterGroup):
+    """Multi-request text-only packed ``terminal_prefill`` graph catalog control."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--packed-prefill",
+        boolean_optional=True,
+        manifest_key="packed_prefill",
+        dict_key="packed_prefill",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
+             " short and prefix-warmed prompt bursts",
+        status_label=lambda v: "packed prefill" if v else None,
+    )
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise TypeError("packed_prefill must be a boolean")
+
+
+@dataclass(frozen=True)
 class StreamOverlapParameters(ParameterGroup):
     """Auxiliary-stream concurrency for recipes that overlap independent branches."""
 

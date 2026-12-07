@@ -15,13 +15,17 @@ from ignition.declaration import (
     SamplingDefaults,
 )
 from ignition.parameters import (
+    MixedPrefillParameters,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import NativeDenseActivationsParameters
+from hyperflare_recipes.parameters import (
+    NativeDenseActivationsParameters,
+    PackedPrefillParameters,
+)
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,7 @@ class Gemma4Parameters(RecipeParameters):
     """Preparation parameters for Gemma 4 checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
 
 
 _GRAPH_BYTES = 4 << 30
@@ -247,6 +252,7 @@ RECIPE = Recipe(
         prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=7),
         prompt_logprobs=PromptLogprobsParameters(),
+        mixed_prefill=MixedPrefillParameters(),
     ),
     ranks=_26B_RANKS,
     plain_ranks=_26B_RANKS,

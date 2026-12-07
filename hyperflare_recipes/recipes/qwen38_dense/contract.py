@@ -3,6 +3,7 @@
 
 """Dense Qwen text and image inputs, recurrent continuations, and paged attention storage."""
 
+from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 from hyperflare_recipes.recipes.qwen38.contract import PATCH_CAPACITIES, VISION, frontend
@@ -28,8 +29,7 @@ def prepare(signatures, buffers, pool, *, vocabulary, image_slots=0):
     if vision:
         inputs["vision"] = c.vision_inputs(
             {field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
-    if "decode" in inputs:
-        inputs["decode"].pop("token_ids", None)
+    mixed_contract_inputs(inputs, world_size=1)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     mtp = any(s.speculation_enabled for s in signatures.values())
     consumed = pool.layout.region("consumed_tokens") if mtp else None
@@ -40,7 +40,7 @@ def prepare(signatures, buffers, pool, *, vocabulary, image_slots=0):
                for name, tensor in pool.pages.items()]
     graphs = c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending, cursor=cursor)
     if vision:
-        prefill_kinds = (p.PREFILL, p.SCORED_PREFILL) + (
+        prefill_kinds = (p.PREFILL, p.SCORED_PREFILL, p.MIXED) + (
             (p.TERMINAL_PREFILL,) if hasattr(p, "TERMINAL_PREFILL") else ()
         )
         missing = [graph["graph"] for graph in graphs

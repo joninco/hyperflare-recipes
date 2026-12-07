@@ -11,7 +11,10 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
+from ignition.errors import UsageError
 from ignition.parameters import (
+    MixedPrefillParameters,
+    ParameterContext,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
@@ -23,6 +26,7 @@ from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
+    PackedPrefillParameters,
 )
 
 # Image feature slot: 16,384 BF16 vectors at the language-model width 5,120.
@@ -45,6 +49,15 @@ class Qwen38DenseParameters(RecipeParameters):
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
+    packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.mixed_prefill is not None and self.mixed_prefill.enabled and self.speculation is not None:
+            raise UsageError(
+                "--mixed-prefill on qwen38_dense requires --no-speculation;"
+                " DFlash2 requires separate prefill and verification graphs"
+            )
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -130,6 +143,7 @@ RECIPE = Recipe(
         ),
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
+        mixed_prefill=MixedPrefillParameters(),
     ),
     verification_rows=0,
     benchmark_world_sizes=(1,),

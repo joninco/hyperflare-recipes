@@ -57,6 +57,13 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
+from hyperflare_recipes.components.packed_prefill import (
+    has_terminal_prefill_op,
+    packed_prefill_graph_name,
+    packed_prefill_max_batch,
+    packed_prefill_max_tokens,
+    packed_prefill_shapes as _packed_prefill_shapes,
+)
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from .recipe import DeepSeek41Parameters, RECIPE
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
@@ -81,9 +88,7 @@ _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 
 
 def _has_terminal_prefill_op() -> bool:
-    from ignition.preparation import runtime_core_pb2 as _pb2
-
-    return hasattr(_pb2, "TERMINAL_PREFILL")
+    return has_terminal_prefill_op()
 
 
 def _default_parameters() -> DeepSeek41Parameters:
@@ -219,31 +224,21 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
         """Compact text-only multi-request ``terminal_prefill`` `(B, W_req, P)` shapes."""
-        if not self.packed_prefill or self.max_active < 2:
-            return ()
-        max_batch = min(self.max_active, self.request_capacity)
         # Per-request width is capped at 128 until per-request decoder suffix replay is implemented.
-        candidates = (
-            (4, 128, 512),
-            (8, 128, 1024),
-            (16, 128, 1024),
-            (16, 128, 2048),
-        )
-        if max_batch < 4:
-            candidates = ((2, 128, 256),)
-        return tuple(
-            (batch, width, packed)
-            for batch, width, packed in candidates
-            if batch <= max_batch and packed <= self.prefill_chunk_size
+        return _packed_prefill_shapes(
+            enabled=self.packed_prefill,
+            max_active=self.max_active,
+            request_capacity=self.request_capacity,
+            prefill_chunk_size=self.prefill_chunk_size,
         )
 
     @property
     def packed_prefill_max_tokens(self) -> int:
-        return max((packed for _, _, packed in self.packed_prefill_shapes), default=0)
+        return packed_prefill_max_tokens(self.packed_prefill_shapes)
 
     @property
     def packed_prefill_max_batch(self) -> int:
-        return max((batch for batch, _, _ in self.packed_prefill_shapes), default=1)
+        return packed_prefill_max_batch(self.packed_prefill_shapes)
 
     @property
     def packed_verification(self) -> bool:
@@ -1653,7 +1648,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                             fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled=enabled)
             for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
-                name = f"packed-terminal-prefill-b{batch_rows}-w{req_tokens}-p{packed_tokens}{suffix}"
+                name = packed_prefill_graph_name(batch_rows, req_tokens, packed_tokens, suffix=suffix)
                 metadata[name] = Metadata.allocate(
                     packed_tokens, batch_rows, blocks, device, max_query_tokens=req_tokens,
                     steering=has_steering,

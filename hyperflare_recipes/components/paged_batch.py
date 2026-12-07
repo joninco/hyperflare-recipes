@@ -61,10 +61,11 @@ class BatchInputs:
     token_ids: torch.Tensor
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
+    prefill_row: torch.Tensor | None = field(default=None, kw_only=True)
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity, steering=False):
+    def allocate(cls, tokens, blocks, device, *, capacity, steering=False, mixed=False):
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device)
 
@@ -77,6 +78,7 @@ class BatchInputs:
             zeros(tokens, torch.int64),
             zeros((capacity, blocks)) - 1,
             zeros(capacity),
+            prefill_row=zeros(1) - 1 if mixed else None,
             steering_scales=zeros(capacity, torch.float32) if steering else None,
         )
 
@@ -94,8 +96,8 @@ class RotaryBatchInputs(BatchInputs):
     prefill_positions: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity):
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=capacity)
+    def allocate(cls, tokens, blocks, device, *, capacity, mixed=False):
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=capacity, mixed=mixed)
         return cls(**inputs.buffers(),
             prefill_positions=torch.zeros((tokens, 3), dtype=torch.int64, device=device))
 
@@ -373,14 +375,20 @@ class PreparedBatch:
         self.token_state.prepare()
         self.token_state.functional()
 
-    def functional(self):
+    def functional(self, *, dynamic_inputs: bool = False):
         """Return validation and packed metadata as local forward values."""
         if self.metadata is not None:
             self.metadata = self.validation_input = self.validation_sum = None
+        if dynamic_inputs:
+            self.token_state.functional(dynamic_inputs=True)
+            self.inputs = None
         return self
 
-    def validate(self):
-        b, r = self.inputs, self.requests
+    def validate(self, inputs=None):
+        b = self.inputs if inputs is None else inputs
+        if b is None:
+            raise ValueError("dynamic prepared batch requires runtime inputs")
+        r = self.requests
         device = r.generation.device
         row_ids = torch.arange(self.rows, device=device)
         slot_ids = torch.arange(r.capacity, device=device)
@@ -456,8 +464,11 @@ class PreparedBatch:
         validation[0, r.capacity:2 * r.capacity].copy_(present_slots)
         return validation, present_slots
 
-    def _begin(self, totals, *, present):
-        b, r, t = self.inputs, self.requests, self.token_state
+    def _begin(self, totals, *, present, inputs=None):
+        b = self.inputs if inputs is None else inputs
+        if b is None:
+            raise ValueError("dynamic prepared batch requires runtime inputs")
+        r, t = self.requests, self.token_state
         device = r.generation.device
         participants = totals[0, r.capacity : 2 * r.capacity]
         bad = present & (
@@ -465,7 +476,14 @@ class PreparedBatch:
         )
         r.status.copy_(torch.where(bad, ERROR, r.status))
         r.error_code.copy_(torch.where(bad, 32, r.error_code))
-        pending_tokens, positions, _, active = t.gather()
+        if inputs is None:
+            pending_tokens, positions, _, active = t.gather()
+        else:
+            pending_tokens, positions, _, active = t.gather(
+                b.row_slot_ids[: self.rows],
+                b.row_generations[: self.rows],
+                b.live_rows,
+            )
         active = active.bool()
         slots = b.row_slot_ids[: self.rows].long().clamp(0, r.capacity - 1)
         raw_lengths = (
@@ -518,11 +536,20 @@ class PreparedBatch:
         )
         return metadata, source_offsets
 
-    def begin(self, totals, *, present):
-        return self._begin(totals, present=present)[0]
+    def begin(self, totals, *, present, inputs=None):
+        return self._begin(totals, present=present, inputs=inputs)[0]
 
-    def finish(self, metadata):
-        self.token_state.consume(metadata.token_ids, metadata.query_start_loc)
+    def finish(self, metadata, *, inputs=None):
+        if inputs is None:
+            self.token_state.consume(metadata.token_ids, metadata.query_start_loc)
+        else:
+            self.token_state.consume(
+                metadata.token_ids,
+                metadata.query_start_loc,
+                row_slot_ids=inputs.row_slot_ids[: self.rows],
+                row_generations=inputs.row_generations[: self.rows],
+                live_rows=inputs.live_rows,
+            )
 
 
 class RotaryBatch(PreparedBatch):
@@ -542,14 +569,17 @@ class RotaryBatch(PreparedBatch):
         if self.mode == "prefill" and not isinstance(inputs, RotaryBatchInputs):
             raise ValueError("three-axis prefill requires uploaded prompt positions")
 
-    def begin(self, totals, *, present):
-        metadata, source_offsets = self._begin(totals, present=present)
+    def begin(self, totals, *, present, inputs=None):
+        b = self.inputs if inputs is None else inputs
+        if b is None:
+            raise ValueError("dynamic rotary batch requires runtime inputs")
+        metadata, source_offsets = self._begin(totals, present=present, inputs=inputs)
         if self.mode == "prefill":
             live = torch.arange(self.tokens, device=metadata.positions.device) < metadata.live_counts[0]
             uploaded = (
-                self.inputs.prefill_positions[: self.tokens]
+                b.prefill_positions[: self.tokens]
                 if source_offsets is None
-                else self.inputs.prefill_positions[source_offsets]
+                else b.prefill_positions[source_offsets]
             )
             rope = torch.where(live[:, None], uploaded, -1)
         else:
@@ -559,10 +589,10 @@ class RotaryBatch(PreparedBatch):
             rope = torch.where(logical >= 0, logical + offset[metadata.requests], -1)[:, None]
         return replace(metadata, rotary_positions=rope)
 
-    def finish(self, metadata):
+    def finish(self, metadata, *, inputs=None):
         if self.mode == "prefill":
             self.commit_rotary(metadata)
-        super().finish(metadata)
+        super().finish(metadata, inputs=inputs)
 
     def commit_rotary(self, metadata):
         """Continue each request's rotary positions past the prompt's largest axis.
