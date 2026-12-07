@@ -578,7 +578,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
     default_max_concurrency: int = 4
-    default_draft_tokens: int = 3
+    default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
 
     @property
