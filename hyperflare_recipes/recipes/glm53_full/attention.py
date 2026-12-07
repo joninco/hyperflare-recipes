@@ -13,6 +13,8 @@ from typing import NamedTuple
 
 import torch
 from b12x.attention import sparse_mla
+from torch._dynamo.exc import Unsupported
+from torch._subclasses.fake_tensor import is_fake
 
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
@@ -35,6 +37,43 @@ def rotary_frequencies(theta, device):
     """Return one persistent FP32 frequency per interleaved rotary pair."""
     pairs = ROTARY // 2
     return persistent_copy(1 / theta ** (torch.arange(pairs, dtype=torch.float32, device=device) / pairs))
+
+
+class _InvalidLatentCache(Unsupported, ValueError):
+    """Report an invalid latent cache layout during Dynamo tracing."""
+
+
+def _check_latent_cache(cache: torch.Tensor, reference: torch.Tensor | None = None) -> None:
+    error = _InvalidLatentCache if is_fake(cache) else ValueError
+    if reference is not None and cache.device != reference.device:
+        raise error("GLM 5.3 latent cache must be on the reference tensor's device")
+    if (cache.ndim != 3 or cache.shape[1:] != (PAGE_RECORDS, RECORD_BYTES)
+            or cache.dtype != torch.uint8 or cache.is_neg() or cache.is_conj()):
+        raise error(f"GLM 5.3 latent cache requires uint8 [pages, {PAGE_RECORDS}, {RECORD_BYTES}] "
+                    "with no lazy view bits")
+    if not (is_fake(cache) or cache.is_meta) and cache.data_ptr() % 16:
+        raise ValueError("GLM 5.3 latent cache requires a 16-byte-aligned base address")
+    page_stride = cache.stride(0)
+    if (cache.stride(2) != 1 or cache.stride(1) != RECORD_BYTES
+            or (cache.shape[0] > 1 and (page_stride < PAGE_RECORDS * RECORD_BYTES or page_stride % 16))):
+        raise error("GLM 5.3 latent cache requires packed records in non-overlapping, 16-byte-aligned pages")
+
+
+_validate_glm_latent_cache = torch.library.custom_op(
+    "flare::validate_glm_latent_cache", _check_latent_cache, mutates_args=())
+_validate_glm_latent_cache.register_fake(_check_latent_cache)
+_validate_glm_latent_cache.register_effect(torch.library.EffectType.ORDERED)
+torch.library.impl("flare::validate_glm_latent_cache", ("Negative", "Conjugate"), torch.library.fallthrough_kernel)
+
+
+@torch.compiler.allow_in_graph
+def _validate_latent_cache(cache, *, device, reference=None):
+    if not isinstance(cache, torch.Tensor):
+        raise ValueError("GLM 5.3 latent cache must be a tensor")
+    if cache.device != device:
+        error = _InvalidLatentCache if is_fake(cache) else ValueError
+        raise error(f"GLM 5.3 latent cache must be on {device}")
+    _validate_glm_latent_cache(cache, reference)
 
 
 @dataclass(frozen=True)
@@ -107,13 +146,14 @@ class PreparedAttention:
             raise ValueError("GLM 5.3 attention requires BF16 input with 6144 columns")
         if mode not in ("decode", "prefill"):
             raise ValueError("GLM 5.3 attention mode must be decode or prefill")
-        if (cache.ndim != 3 or cache.shape[1:] != (PAGE_RECORDS, RECORD_BYTES) or cache.dtype != torch.uint8
-                or weights["input_proj"].shape != (width, 6144)
+        self.device = source.device
+        _validate_latent_cache(cache, device=self.device)
+        if (weights["input_proj"].shape != (width, 6144)
                 or weights["q_b_proj"].shape != (heads * (NOPE + ROTARY), QUERY_RANK)
                 or weights["key"].shape != (heads, NOPE, LATENT)
                 or weights["value"].shape != (heads, LATENT, VALUE)
                 or weights["o_proj"].shape != (6144, heads * VALUE)):
-            raise ValueError("GLM 5.3 latent cache or projection dimensions disagree with the attention head partition")
+            raise ValueError("GLM 5.3 projection dimensions disagree with the attention head partition")
         if selects and weights["indexer.weights_proj"].shape != (32, 6144):
             raise ValueError("GLM 5.3 index head weights require a [32, 6144] projection")
 
@@ -144,8 +184,9 @@ class PreparedAttention:
             buffers("attention.content_by_head", heads, rows, NOPE), weights["key"],
             buffers("attention.absorbed_by_head", heads, rows, LATENT),
             major="n", session=session, name=f"{name}.absorb_query")
+        attended_by_head = buffers("attention.attended_by_head", heads, rows, LATENT)
         self.expand = BatchedUnquantizedProjection(
-            buffers("attention.attended_by_head", heads, rows, LATENT), weights["value"],
+            attended_by_head, weights["value"],
             buffers("attention.expanded_by_head", heads, rows, VALUE),
             major="n", session=session, name=f"{name}.expand_value")
         caps = sparse_mla.Caps(
@@ -154,28 +195,30 @@ class PreparedAttention:
             max_kv_rows=max(cache.shape[0] * PAGE_RECORDS, (max_cache_pages or 0) * PAGE_TOKENS),
             kv_dtype=torch.uint8, head_dim=LATENT + ROTARY, v_head_dim=LATENT, page_size=PAGE_RECORDS,
             model_type=sparse_mla.ModelType.GLM_NSA, cache_record_bytes=RECORD_BYTES,
-            mode="decode" if mode == "decode" else "extend")
+            mode="decode" if mode == "decode" else "extend", head_major_output=(mode == "decode"))
+        attended = (attended_by_head.transpose(0, 1) if caps.head_major_output
+                    else buffers("attention.attended", rows, heads, LATENT))
         self.attention = PreparedSparseMLA(
             buffers("attention.absorbed", rows, heads, LATENT + ROTARY), cache,
             buffers("attention.selected", rows, TOPK, dtype=torch.int32),
             buffers("attention.visible", rows, dtype=torch.int32),
-            buffers("attention.lengths", rows, dtype=torch.int32),
-            buffers("attention.attended", rows, heads, LATENT),
+            buffers("attention.lengths", rows, dtype=torch.int32), attended,
             caps=caps, session=session, name=f"{name}.attention", workspace=workspace)
 
     @staticmethod
     def _by_head(value):
         """[rows, heads, width] as a [heads, rows, width] stack whose head matrices do not interleave.
 
-        One row's heads already lie in that order, and more rows are gathered head by head.
+        A single row or head-major storage needs only a transposed view.
         """
         return value.transpose(0, 1) if value.shape[0] == 1 else value.transpose(0, 1).contiguous()
 
     def rebind_pages(self, cache):
         """Bind both the latent writer and the attention reader to the replacement pool."""
-        self.cache = cache
+        _validate_latent_cache(cache, device=self.device)
         if self.attention is not None:
             self.attention.rebind_cache(cache)
+        self.cache = cache
 
     def functional(self, *, session):
         for projection in self.projections.values():
@@ -186,6 +229,7 @@ class PreparedAttention:
         return self
 
     def _store(self, projected, metadata, angles, *, query=None):
+        _validate_latent_cache(self.cache, device=self.device, reference=projected)
         store_glm_latent(projected, self.weights.get("q_a_layernorm.weight"), self.weights["kv_a_layernorm.weight"],
                          angles, metadata.token_slots[:projected.shape[0]], self.cache, self.eps, query=query)
 

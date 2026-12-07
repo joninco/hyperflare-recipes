@@ -21,6 +21,9 @@ import torch
 import triton
 import triton.language as tl
 from b12x.preparation import CollectiveRequirement, PreparedCall
+from torch._dynamo.exc import Unsupported
+from torch._subclasses.fake_tensor import is_fake
+from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
 from ignition.preparation.tuning import declare, register_finalizer
 
@@ -1689,6 +1692,7 @@ class WeightedGroupSource:
 def _all_reduce_rmsnorm(source: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor,
                        output: torch.Tensor, handle: int, input_addend: torch.Tensor | None = None,
                        group_weights: torch.Tensor | None = None, group_ids: torch.Tensor | None = None) -> None:
+    _validate_fused_call_disjointness(residual, [source, input_addend, weight, group_weights, group_ids], output, handle)
     owner = _OWNERS[handle]
     owner.runtime.all_reduce_fused_add_rms_norm(source, residual, weight, owner.eps, plan=owner.plan,
         out=output, residual_out=residual, zero_centered=owner.zero_centered, reduction_dtype=owner.reduction_dtype,
@@ -1702,39 +1706,199 @@ def _fake_all_reduce_rmsnorm(source, residual, weight, output, handle, input_add
     pass
 
 
+def _disjoint_from_operands(destination, operands, *, fake=False):
+    """Return whether a contiguous destination is disjoint from every supplied contiguous operand."""
+    if destination is None:
+        return True
+
+    def byte_range(tensor):
+        if fake:
+            itemsize = tensor.element_size()
+            start = tensor.storage_offset() * itemsize
+            return start, start + tensor.numel() * itemsize
+        start = tensor.data_ptr()
+        return start, start + tensor.nbytes
+
+    start, end = byte_range(destination)
+    for tensor in operands:
+        if tensor is None or tensor.device != destination.device:
+            continue
+        if fake and tensor.untyped_storage() is not destination.untyped_storage():
+            continue
+        other_start, other_end = byte_range(tensor)
+        # A symbolic overlap that tracing cannot decide is checked on the real operands.
+        if guard_or_false(torch.sym_max(start, other_start) < torch.sym_min(end, other_end)):
+            return False
+    return True
+
+
+class _InvalidFusedOperand(Unsupported, ValueError):
+    """Expose invalid traced operands as ValueError through Dynamo's FakeTensor execution."""
+
+
+@torch.compiler.allow_in_graph
+def validate_fused_all_reduce_rows(source, residual, rows):
+    """Check the full matrices before a sliced reduction allocates or launches."""
+    if source.ndim != 2 or residual.ndim != 2 or source.shape[0] != rows or residual.shape != source.shape:
+        error = _InvalidFusedOperand if is_fake(source) else ValueError
+        raise error(f"sliced reduction requires matching source and residual matrices with {rows} rows")
+
+
+def _fused_operand_layouts(residual, output, source, addend, weight, group_weights, group_ids):
+    return tuple(None if tensor is None else (tuple(tensor.shape), tensor.dtype, tensor.device)
+                 for tensor in (residual, output, source, addend, weight, group_weights, group_ids))
+
+
+def _check_fused_operand_layouts(tensors, layouts, *, fake, error):
+    names = ("residual", "output", "source", "input addend", "norm weight", "group weights", "group IDs")
+    for name, tensor, layout in zip(names, tensors, layouts, strict=True):
+        if tensor is None or layout is None:
+            if tensor is not layout:
+                raise error(f"fused all-reduce {name} presence differs from the prepared plan")
+            continue
+        shape, dtype, device = layout
+        if (tensor.dtype != dtype or tensor.device != device or tensor.ndim != len(shape)
+                or any(guard_or_false(actual != expected) for actual, expected in zip(tensor.shape, shape))):
+            raise error(f"fused all-reduce {name} requires shape {shape} and dtype {dtype} on {device}")
+        alignment = tensor.element_size() if name in ("group weights", "group IDs") else 16
+        if not fake and tensor.data_ptr() % alignment:
+            raise error(f"fused all-reduce {name} requires a {alignment}-byte-aligned address")
+
+
+def _validate_fused_call_disjointness(residual: torch.Tensor, read_operands: list[torch.Tensor | None],
+                                      output: torch.Tensor | None = None, handle: int | None = None) -> None:
+    """Check live operands before each reduction's functionalization clone or kernel launch.
+
+    FakeTensor tracing preserves storage identity across in-place mutations. The eager,
+    aot_eager, and inductor backends reject statically known overlaps involving a destination
+    in composed reductions. When Inductor reinplaces consecutive reductions on the residual,
+    the runtime check also sees aliases introduced after disjoint warmup.
+
+    After a disjoint warmup, passing the same tensor as a destination and a read
+    operand triggers Dynamo retracing and rejection. With aot_eager, functionalization
+    can replace a previously mutated residual with a temporary. The caller must keep
+    the original residual disjoint from the next reduction's reads and other destinations.
+    The downstream check sees the temporary even when distinct input views overlap in one storage.
+    """
+    fake = residual.is_meta or is_fake(residual)
+    error = _InvalidFusedOperand if fake else ValueError
+    operands = [tensor for tensor in read_operands if tensor is not None]
+    destinations = [residual] if output is None else [residual, output]
+    for tensor in (*operands, *destinations):
+        if tensor.is_neg() or tensor.is_conj():
+            raise error("fused all-reduce operands require clear lazy-negative and conjugate view bits")
+        # Tensor.is_contiguous() converts the symbolic predicate to bool before guard_or_true can see it.
+        contiguous = (guard_or_true(torch.ops.aten.sym_is_contiguous.default(tensor)) if fake
+                      else tensor.is_contiguous())
+        if not contiguous:
+            raise error("fused all-reduce operands must be contiguous")
+    for destination in destinations:
+        if not _disjoint_from_operands(destination, operands, fake=fake):
+            raise error("fused all-reduce destinations must be disjoint from all read operands and each other")
+        operands.append(destination)
+    # A symbolic plan handle resolves to its prepared operand layouts at execution.
+    if handle is not None and not (fake and isinstance(handle, torch.SymInt)):
+        _check_fused_operand_layouts((residual, output, *read_operands), _OWNERS[handle]._operand_layouts,
+                                     fake=fake, error=error)
+
+
+# Order the check before this reduction's functionalization clone (auto_functionalized_v2) or kernel launch.
+validate_fused_all_reduce = torch.library.custom_op(
+    "flare::validate_fused_all_reduce", _validate_fused_call_disjointness, mutates_args=())
+validate_fused_all_reduce.__doc__ = _validate_fused_call_disjointness.__doc__
+validate_fused_all_reduce.register_fake(_validate_fused_call_disjointness)
+validate_fused_all_reduce.register_effect(torch.library.EffectType.ORDERED)
+# Preserve lazy view bits until validation. The default dispatch kernels materialize these operands.
+torch.library.impl("flare::validate_fused_all_reduce", ("Negative", "Conjugate"), torch.library.fallthrough_kernel)
+
+
+def validate_fused_all_reduce_slice(operation, source, residual, output):
+    """Check the actual row views and bound reads against this slice's prepared plan."""
+    reads = [source, operation.input_addend, getattr(operation, "weight", None),
+             operation.group_weights, operation.group_ids]
+    validate_fused_all_reduce(residual, reads, output, operation.handle)
+
+
 class PreparedAllReduceRMSNorm:
     """Reduce an optional rounded source sum, update the residual, and normalize.
 
     Weighted groups reduce in group order with separate FP32 multiplies and
     adds, then round to source precision. An input addend shares the logical
-    [rows, hidden] geometry and dtype; its FP32 addition rounds to source
-    precision before tensor-parallel reduction.
+    [rows, hidden] geometry and dtype. Its FP32 addition rounds to source
+    precision before tensor-parallel reduction. The operation updates the residual in place.
+    Both results must be disjoint from each other and from the contributions
+    and norm weight that other rows or ranks can still read. `validate_fused_all_reduce`
+    checks the live operands before this reduction's functionalization clone or launch.
     """
 
     @staticmethod
-    def fits(runtime, source):
+    def fits(runtime, source, residual=None, weight=None, output=None, *, input_addend=None,
+             round_before_weight=False, reduction_order="local", trigger_dependents=False):
+        """Check one-shot capacity, reduction semantics, and the supplied operand layouts."""
         from b12x.comm import pcie
 
-        if isinstance(source, WeightedGroupSource):
-            if not isinstance(runtime, pcie.AllReduce) or runtime.algorithm != "oneshot" or not runtime.single_channel:
+        if not isinstance(runtime, pcie.AllReduce) or runtime.algorithm != "oneshot" or not runtime.single_channel:
+            return False
+        if (type(round_before_weight) is not bool or type(trigger_dependents) is not bool
+                or not isinstance(reduction_order, str) or reduction_order not in ("local", "shard_owner")):
+            return False
+        if round_before_weight or reduction_order != "local" or trigger_dependents:
+            try:
+                from b12x.comm.pcie._oneshot_preparation import _fused_semantics
+
+                parameters = inspect.signature(_fused_semantics).parameters
+            except (ImportError, TypeError, ValueError):
                 return False
+            if not {"round_before_weight", "reduction_order", "trigger_dependents"}.issubset(parameters):
+                return False
+        source_storage = source.values if isinstance(source, WeightedGroupSource) else source
+        if not isinstance(source_storage, torch.Tensor):
+            return False
+        # The plan records independent residual, affine weight, and normalized output dtypes.
+        operands = (source_storage, residual, weight, output, input_addend)
+        if any(not isinstance(tensor, torch.Tensor) or tensor.device != runtime.device
+               or tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+               or tensor.is_neg() or tensor.is_conj() or not tensor.is_contiguous() or tensor.data_ptr() % 16
+               for tensor in operands if tensor is not None):
+            return False
+        if isinstance(source, WeightedGroupSource) or input_addend is not None:
             channel = runtime.prepared_channel_for_stream(None, None)
             if not pcie.oneshot_has_eager_tables(channel):
                 return False
-            source, *_ = pcie.oneshot_grouped_inputs(source.values, **source.arguments())
-        return (isinstance(runtime, pcie.AllReduce) and runtime.algorithm == "oneshot"
-                and runtime.single_channel and source.ndim == 2 and source.shape[0] > 0
-                and source.is_contiguous() and source.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        read_operands = (source_storage, input_addend, weight)
+        if isinstance(source, WeightedGroupSource):
+            if any(not isinstance(tensor, torch.Tensor) or tensor.is_neg() or tensor.is_conj()
+                   for tensor in (source.weights, source.ids)):
+                return False
+            read_operands += (source.weights, source.ids)
+            try:
+                source, *_ = pcie.oneshot_grouped_inputs(source.values, **source.arguments())
+            except ValueError:
+                return False
+        return (source.ndim == 2 and source.shape[0] > 0
                 and source.shape[1] * source.element_size() % 16 == 0
-                and 0 < source.numel() * source.element_size() <= runtime.max_size)
+                and 0 < source.numel() * source.element_size() <= runtime.max_size
+                and (residual is None or residual.shape == source.shape)
+                and (weight is None or weight.shape == source.shape[-1:])
+                and (output is None or output.shape == source.shape)
+                and (input_addend is None or (input_addend.shape == source.shape and input_addend.dtype == source.dtype))
+                and _disjoint_from_operands(residual, read_operands)
+                and _disjoint_from_operands(output, (*read_operands, residual)))
 
     def __init__(self, source, residual, weight, output, *, eps, runtime, session, coordinator, name,
-                 zero_centered=False, reduction_dtype=None, input_addend=None):
+                 zero_centered=False, reduction_dtype=None, input_addend=None, round_before_weight=False,
+                 reduction_order="local", trigger_dependents=False):
         import torch.distributed as dist
         from b12x.comm.pcie import oneshot_prepare_fused_call as _prepare_fused_call
 
-        if not self.fits(runtime, source):
-            raise ValueError("fused all-reduce RMSNorm requires a single-channel one-shot runtime within its capacity")
+        if not self.fits(runtime, source, residual, weight, output, input_addend=input_addend,
+                         round_before_weight=round_before_weight,
+                         reduction_order=reduction_order, trigger_dependents=trigger_dependents):
+            raise ValueError("fused all-reduce RMSNorm requires a single-channel one-shot runtime with sufficient "
+                             "capacity and supported reduction options. Source values, addend, norm weight, "
+                             "residual, and output must be contiguous and 16-byte-aligned. All operands require "
+                             "clear negative and conjugate bits. The residual and output "
+                             "require disjoint storage ranges separate from the contributions and norm weight.")
         self.runtime, self.residual, self.weight, self.output = runtime, residual, weight, output
         self.input_addend = input_addend
         grouped = source if isinstance(source, WeightedGroupSource) else None
@@ -1743,10 +1907,16 @@ class PreparedAllReduceRMSNorm:
         self.group_ids = None if grouped is None else grouped.ids
         self.group_id_limit = 0 if grouped is None else grouped.id_limit
         source = source if grouped is None else grouped.values
+        self._operand_layouts = _fused_operand_layouts(residual, output, source, input_addend, weight,
+                                                      self.group_weights, self.group_ids)
         self.eps, self.zero_centered, self.reduction_dtype = eps, zero_centered, reduction_dtype
+        semantics = {}
+        if round_before_weight or reduction_order != "local" or trigger_dependents:
+            semantics = dict(round_before_weight=round_before_weight, reduction_order=reduction_order,
+                             trigger_dependents=trigger_dependents)
         self.plan = runtime.plan(source, operation="all_reduce_fused_add_rms_norm", residual=residual,
             weight=weight, out=output, residual_out=residual, zero_centered=zero_centered, reduction_dtype=reduction_dtype,
-            input_addend=input_addend, **group_arguments)
+            input_addend=input_addend, **group_arguments, **semantics)
         ranks = tuple(dist.get_process_group_ranks(runtime.exchange_group))
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: _prepare_fused_call(state, inp=source, residual=residual, weight=weight,
@@ -1762,12 +1932,15 @@ class PreparedAllReduceRMSNorm:
         return self
 
     def __call__(self, source, residual, *, output=None, input_addend=None, group_weights=None, group_ids=None):
-        """Return the normalized rows. A functional call writes them to `output` when the caller owns one."""
+        """Write normalized rows to the caller's output, the bound output, or a fresh functional output."""
         if self.output is not None:
-            output = self.output
+            if output is None:
+                output = self.output
             input_addend, group_weights, group_ids = self.input_addend, self.group_weights, self.group_ids
         elif output is None:
             output = torch.empty_strided(self.output_layout[0], self.output_layout[1], dtype=self.output_layout[2], device=source.device)
+        validate_fused_all_reduce(residual, [source, input_addend, self.weight, group_weights, group_ids],
+                                  output, self.handle)
         _all_reduce_rmsnorm(source, residual, self.weight, output, self.handle, input_addend,
                            group_weights, group_ids)
         return output
@@ -1778,6 +1951,7 @@ def _all_reduce_add(source: torch.Tensor, residual: torch.Tensor, handle: int,
                     input_addend: torch.Tensor | None = None,
                     group_weights: torch.Tensor | None = None,
                     group_ids: torch.Tensor | None = None) -> None:
+    _validate_fused_call_disjointness(residual, [source, input_addend, None, group_weights, group_ids], handle=handle)
     owner = _OWNERS[handle]
     owner.runtime.all_reduce_fused_add(source, residual, plan=owner.plan,
         input_addend=input_addend, group_weights=group_weights,
@@ -1790,17 +1964,25 @@ def _fake_all_reduce_add(source, residual, handle, input_addend=None, group_weig
 
 
 class PreparedAllReduceAdd:
-    """Reduce weighted contributions and update every residual row in place."""
+    """Reduce weighted contributions and update every residual row in place.
 
-    fits = staticmethod(PreparedAllReduceRMSNorm.fits)
+    `validate_fused_all_reduce` checks that the live residual is disjoint from the
+    contributions before this reduction's functionalization clone or launch.
+    """
+
+    @staticmethod
+    def fits(runtime, source, residual=None, *, input_addend=None):
+        return PreparedAllReduceRMSNorm.fits(runtime, source, residual, input_addend=input_addend)
 
     def __init__(self, source, residual, *, runtime, session, coordinator, name,
                  reduction_dtype=None, input_addend=None):
         import torch.distributed as dist
         from b12x.comm.pcie import oneshot_prepare_fused_call as _prepare_fused_call
 
-        if not self.fits(runtime, source):
-            raise ValueError("residual reduction requires a single-channel one-shot runtime within capacity")
+        if not self.fits(runtime, source, residual, input_addend=input_addend):
+            raise ValueError("residual reduction requires compatible contiguous, 16-byte-aligned operands within "
+                             "one-shot capacity, clear negative and conjugate bits, and a residual disjoint "
+                             "from all contributions")
         self.runtime, self.input_addend = runtime, input_addend
         grouped = source if isinstance(source, WeightedGroupSource) else None
         arguments = {} if grouped is None else grouped.arguments()
@@ -1808,6 +1990,8 @@ class PreparedAllReduceAdd:
         self.group_ids = None if grouped is None else grouped.ids
         self.group_id_limit = 0 if grouped is None else grouped.id_limit
         source = source if grouped is None else grouped.values
+        self._operand_layouts = _fused_operand_layouts(residual, None, source, input_addend, None,
+                                                      self.group_weights, self.group_ids)
         self.plan = runtime.plan(source, operation="all_reduce_fused_add", residual=residual,
             residual_out=residual, reduction_dtype=reduction_dtype, input_addend=input_addend, **arguments)
         ranks = tuple(dist.get_process_group_ranks(runtime.exchange_group))
@@ -1825,10 +2009,11 @@ class PreparedAllReduceAdd:
         return self
 
     def __call__(self, source, residual, *, input_addend=None, group_weights=None, group_ids=None):
-        _all_reduce_add(source, residual, self.handle,
-                        self.input_addend if input_addend is None else input_addend,
-                        self.group_weights if group_weights is None else group_weights,
-                        self.group_ids if group_ids is None else group_ids)
+        input_addend = self.input_addend if input_addend is None else input_addend
+        group_weights = self.group_weights if group_weights is None else group_weights
+        group_ids = self.group_ids if group_ids is None else group_ids
+        validate_fused_all_reduce(residual, [source, input_addend, None, group_weights, group_ids], handle=self.handle)
+        _all_reduce_add(source, residual, self.handle, input_addend, group_weights, group_ids)
         return residual
 
 
