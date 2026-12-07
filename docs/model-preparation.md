@@ -128,15 +128,15 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `--mixed-prefill`, `--row-shard-prefill`, and `--expert-scale-compression csf`.
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
-  with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
-  default to `csf`; `qwen38`, `qwen4_35b`, `step5`, `minimax_m3`, `inkling2`,
-  `inkling2_mini` opt in).
+  with shared per-rank expansion scratch (`deepseek41`, `glm53_full`, `kimi3`,
+  `kimi31` default to `csf`; `qwen38`, `qwen4_35b`, `step5`, `minimax_m3`,
+  `inkling2`, `inkling2_mini` opt in).
 - **`--online-mxfp8` / `--online-mxfp8-scope`:** Converts eligible BF16
   projections to MXFP8 at load time (scope choices are recipe-specific).
 - **`--draft-head-quantization` / `--draft-body-quantization` /
-  `--markov-head-quantization`:** Prepare quantized learned-draft weights while
-  retaining target checkpoint precision (`nvfp4`, `mxfp8`, or row-scaled `fp8`
-  where supported).
+  `--draft-experts-quantization` / `--markov-head-quantization`:** Prepare
+  quantized learned-draft weights while retaining target checkpoint precision
+  (`nvfp4`, `mxfp8`, or row-scaled `fp8` where supported).
 - **`--packed-prefill` (`PackedPrefillParameters`):** Opt-in text-only packed
   multi-request `TERMINAL_PREFILL` shapes (`W_req = 128`, `P <= 2,048`) on
   `deepseek41`, `gemma4`, `qwen38_dense`, `inkling2`, and `inkling2_mini`.
@@ -149,7 +149,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 18 recipes registered in
+All 19 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -162,6 +162,7 @@ architecture, quirks, and qualification status):
 | [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek4` (`deepseek-v4-flash`) | 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 packed (128, b=64) | Y / Y / N | `--draft-head-quantization`, `--markov-head-quantization`, `--no-stream-overlap` |
 | [GLM 5.3](models/glm53.md) | `glm53` (`glm-5.3-flash`, `glm-5.3-flash-nvfp4`) | 1, 2, 4 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--row-shard-attention`, `--draft-projection-quantization`, `--no-context-parallel` |
+| [GLM 5.3](models/glm53.md) | `glm53_full` (`glm-5.3`, `glm-5.3-nvfp4`) | 8 | 1,048,576 (256) | 32 / 4096 / 5 rect (128) | N / N / N | `--expert-scale-compression`, `--draft-head-quantization`, `--draft-experts-quantization` |
 | [Kimi](models/kimi.md) | `kimi3` (`kimi-k3-mxfp4-csf`, `kimi-k3`, `kimi-k3-dspark`) | 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--enable-offload`, `--row-shard-prefill`, `--online-mxfp8`, `--expert-scale-compression`, `--no-context-parallel` |
 | [Kimi](models/kimi.md) | `kimi31` (`kimi-k3.1-pro`) | 8, 16 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dflash2`) | Y / Y / Y | `--enable-offload`, `--dcp-size`, `--row-shard-prefill`, `--online-mxfp8`, `--online-mxfp8-scope`, `--draft-*-quantization` |
 | [Inkling 2](models/inkling2.md) | `inkling2` (`inkling-2-small-nvfp4`) | 4 | 1,048,576 (128) | 8 / 4096 / 7 packed (128, b=64) | Y / N / N | `--packed-prefill`, `--row-shard-prefill`, `--expert-scale-compression`, `--online-mxfp8`, `--draft-*-quantization` |

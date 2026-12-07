@@ -61,3 +61,49 @@ identical rank selection; logged under `context_compositions`).
   all-`NODE` PCIe topology) serving 258,000-token prompts on `glm-5.3-flash`.
   TP2, PCIe switches, SM121, and pre-race core compatibility remain open in
   [docs/TODO.txt](../TODO.txt).
+
+---
+
+# GLM 5.3 (`glm53_full`)
+
+Prepares text-only 744B `GlmMoeDsaForCausalLM` checkpoints (78 target decoder
+layers, one multi-token prediction draft layer, 256 routed NVFP4 experts per
+sparse layer, and 21 sparse-attention indexer layers) at single-host TP8 on
+SM120 or SM121 GPUs. Logical context is 1,048,576 tokens with 256-token pages,
+4,096-token default prefill chunks, and rectangular MTP speculation (5 drafts
+default, max 7, `draft_lag=1`, 128-row cap).
+
+## Checkpoints and precision
+
+| Alias | Repository | Stored / Device | Target & draft arithmetic |
+| --- | --- | ---: | --- |
+| `glm-5.3` | `local-inference-lab/GLM-5.3-NVFP4-CSF@a4d406932f2db96db8e852867c7939f448e0cd6f` | 412.4 / 412.4 GiB (CSF) / 432.9 GiB (native) | Lossless `lil-nvfp4-csf-checkpoint/1` routed-expert scales (requires `ignition` NVFP4-CSF reader support); NVFP4 target experts run A16 decode + calibrated A4 prefill (`B12X_W4A16_A4_PREFILL=1`); BF16 draft layer (`18.5 GiB`). |
+| `glm-5.3-nvfp4` | `local-inference-lab/GLM-5.3-NVFP4@cca10d1586255195d3279785fc85577bfc1e9227` | 432.9 / 432.9 GiB (native) | Identical weight values in plain safetensors; defaults to `--expert-scale-compression csf` (compressing scales at load) or `--expert-scale-compression native`. |
+
+- **Reductions:** Prefill graphs of at least 512 rows reduce through the
+  copy-engine DMA ring (`create_dma_all_reduce_runtime`); smaller prefill and
+  decode graphs reduce through the PCIe all-reduce channel, using eight-row
+  sliced fused all-reduce/RMSNorm in decode and verification.
+- **Recipe-specific flags (`Glm53FullParameters`):**
+  - `--expert-scale-compression csf|native` (default `csf`).
+  - `--draft-head-quantization nvfp4` and `--draft-experts-quantization nvfp4`:
+    optional load-time NVFP4 quantization for draft proposals while leaving
+    target verification in BF16.
+- **Qualification:** Qualified on single-host 8× RTX PRO 6000 Blackwell Max-Q
+  (SM120, all eight GPUs at PCIe Gen5 x16) for `glm-5.3` at TP8 without decode
+  context parallelism. `ModelWeights.load` with `--expert-scale-compression csf`
+  versus `native` allocates `60.222 GB` (`56.086 GiB`) vs `62.805 GB`
+  (`58.492 GiB`) per rank on `GLM-5.3-NVFP4-CSF` (`-2.583 GB`/rank, `-20.661 GB`
+  total) and `60.249 GB` vs `62.773 GB` per rank on `GLM-5.3-NVFP4`
+  (`-2.525 GB`/rank, `-20.196 GB` total). An exported `glm-5.3` core served via
+  `flare run` loads `448.0 GiB` of weights (`58.21–58.23 GiB` loaded and
+  `36.22–36.24 GiB` cache budget per GPU; `289.2 GiB` KV cache / `699,904`
+  tokens / `2,550` snapshot slots) and measures `5,165–5,272 tok/s` wall
+  (`5,185–5,293 tok/s` GPU) on 12.6k–25.4k token prefill prompts with the
+  4,096-token DMA ring, and speculative decode throughput of `142.7 tok/s` at
+  `c=1` (`14.61 ms/round`, `2.16 tok/round`, `37.3%` accept), `339.5 tok/s` at
+  `c=4` (`84.9 tok/s/req`, `19.26 ms/round`, `7.13 tok/round`, `62.3%` accept),
+  and `451.0 tok/s` at `c=8` (`56.4 tok/s/req`, `24.96 ms/round`,
+  `12.67 tok/round`, `70.0%` accept). Full export and serving of
+  `glm-5.3-nvfp4` and SM121 qualification remain open in
+  [docs/TODO.txt](../TODO.txt).

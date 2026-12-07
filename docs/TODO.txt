@@ -1,3 +1,17 @@
+[ ] Complete remaining GLM 5.3 (`glm53_full`) qualification beyond 8xSM120
+    `glm-5.3`: run full 744B TP8 export and native serving of the secondary
+    `glm-5.3-nvfp4` checkpoint on SM120 and qualify both checkpoints on SM121.
+    Close when SM121 and `glm-5.3-nvfp4` export and serving measurements are
+    recorded in docs/models/glm53.md.
+
+[ ] Pin FlashInfer beyond `1a4ac8ba` to a revision containing
+    logical-position tie breaking in FP8 sparse selection and column-based
+    split-K in the packed W4A16 expert kernel. Without column-based split-K,
+    `test_text_stack_matches_reference_at_eight_ranks` fails its causal-suffix
+    bitwise check at layer 13 when neighboring rows change distinct expert
+    counts. Close when a locked install passes the full eight-rank target
+    regression including `_check_causal_suffix`.
+
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
     violates exact-output prompts; a long-prefix lookup also intermittently
